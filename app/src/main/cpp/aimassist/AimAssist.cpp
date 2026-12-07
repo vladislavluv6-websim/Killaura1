@@ -1645,9 +1645,12 @@ int AimAssist::kaCritLead(const Settings &settings) const {
 
 float AimAssist::kaFallRoom(void *player) const {
   if (!m_kaGroundValid || !player) return 0.0f;
-  Vec3 pos{};
-  if (!m_bridge.getPosition(player, pos)) return 0.0f;
-  return std::max(0.0f, pos.y - m_kaGroundY);
+  // StateVector position can be eye-level for players; use the hitbox bottom
+  // so the room is measured from the feet, exactly like the script's
+  // downward ray from p.position.
+  Aabb box{};
+  if (!m_bridge.getActorBounds(player, box)) return 0.0f;
+  return std::max(0.0f, box.min.y - m_kaGroundY);
 }
 
 bool AimAssist::kaCritWillLand(float room) const {
