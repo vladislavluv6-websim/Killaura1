@@ -1749,7 +1749,8 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
       now - m_kaLastCritSampleMs < 45) {
     return;
   }
-  m_kaLastCritSampleMs = now;
+  // kaUpdateCritState integrates fall distance from the previous sample, so
+  // the timestamp is advanced there, not here.
   m_kaLastTickMs = now;
 
   const float gj = settings.killauraAttackHumanize

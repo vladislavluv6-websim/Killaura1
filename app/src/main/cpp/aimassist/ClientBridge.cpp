@@ -1576,8 +1576,9 @@ bool ClientBridge::initialize() {
     if (maps.libStart != 0) {
       const uintptr_t authWrite =
           maps.libStart + offsets::kPlayerAuthInputWriteFileOffset;
+      // 1.26.60.4 arm64: stp x29,x30; stp x28,?; stp x22,x21; stp x20,x19.
       static const unsigned char kPrologue[16] = {
-          0xfd, 0x7b, 0xbc, 0xa9, 0xf7, 0x0b, 0x00, 0xf9,
+          0xfd, 0x7b, 0xbc, 0xa9, 0xfc, 0x5f, 0x01, 0xa9,
           0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9};
       if (std::memcmp(reinterpret_cast<const void *>(authWrite), kPrologue,
                       sizeof(kPrologue)) == 0) {
