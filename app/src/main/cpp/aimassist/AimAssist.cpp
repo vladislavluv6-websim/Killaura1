@@ -1887,13 +1887,9 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   m_kaPending.pitch = targetPitch;
   m_kaPending.valid = true;
 
-  if (bestDist <= settings.killauraDistance) {
-    ViewAngles current{};
-    if (m_bridge.getViewAngles(player, current)) {
-      kaApplyClientRotation(player, current, settings, targetYaw, targetPitch,
-                            bestDist);
-    }
-  }
+  // Camera stays fully under the player's control. Rotation is only written
+  // into the outgoing PlayerAuthInput packet (silent aim), never applied to
+  // the local view.
 }
 
 bool AimAssist::handleKillauraPacket(void *packet) {
