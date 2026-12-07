@@ -45,6 +45,28 @@ public class InbuiltModManager {
     private static final String KEY_KILLAURA_RANGE = "killaura_range";
     private static final String KEY_KILLAURA_CONE = "killaura_cone";
     private static final String KEY_KILLAURA_REACTION = "killaura_reaction";
+    private static final String KEY_KILLAURA_DISTANCE = "killaura_distance";
+    private static final String KEY_KILLAURA_TARGET_RANGE = "killaura_target_range";
+    private static final String KEY_KILLAURA_ROT_MODE = "killaura_rot_mode";
+    private static final String KEY_KILLAURA_ROT_SPEED = "killaura_rot_speed";
+    private static final String KEY_KILLAURA_ATTACK_TARGET = "killaura_attack_target";
+    private static final String KEY_KILLAURA_HIT_EXPAND = "killaura_hit_expand";
+    private static final String KEY_KILLAURA_CPS_MIN = "killaura_cps_min";
+    private static final String KEY_KILLAURA_CPS_MAX = "killaura_cps_max";
+    private static final String KEY_KILLAURA_AIM_NOISE = "killaura_aim_noise";
+    private static final String KEY_KILLAURA_MISS_CHANCE = "killaura_miss_chance";
+    private static final String KEY_KILLAURA_LOCK_BREAK = "killaura_lock_break";
+    private static final String KEY_KILLAURA_WALL_CHECK = "killaura_wall_check";
+    private static final String KEY_KILLAURA_ONLY_CRIT = "killaura_only_crit";
+    private static final String KEY_KILLAURA_CRIT_GAP = "killaura_crit_gap";
+    private static final String KEY_KILLAURA_CRIT_PRECISE = "killaura_crit_precise";
+    private static final String KEY_KILLAURA_CRIT_GATE = "killaura_crit_gate";
+    private static final String KEY_KILLAURA_CRIT_MIN_FALL = "killaura_crit_min_fall";
+    private static final String KEY_KILLAURA_HUMANIZE = "killaura_humanize";
+    private static final String KEY_KILLAURA_SKIP = "killaura_attack_skip";
+    private static final String KEY_KILLAURA_GATE_JITTER = "killaura_crit_gate_jitter";
+    private static final String KEY_KILLAURA_AIM_TREMOR = "killaura_aim_tremor";
+    private static final String KEY_KILLAURA_PAUSE_GUI = "killaura_pause_gui";
     private static final String KEY_AIM_ASSIST_ROT_RECORDING = "aim_assist_rot_recording";
     private static final String KEY_AIM_ASSIST_TARGET_PLAYERS = "aim_assist_target_players";
     private static final String KEY_AIM_ASSIST_TARGET_MOBS = "aim_assist_target_mobs";
@@ -646,19 +668,199 @@ public class InbuiltModManager {
     }
 
     public int getKillauraCone() {
-        return Math.max(20, Math.min(180, prefs.getInt(KEY_KILLAURA_CONE, 90)));
+        return Math.max(30, Math.min(360, prefs.getInt(KEY_KILLAURA_CONE, 120)));
     }
 
     public void setKillauraCone(int cone) {
-        prefs.edit().putInt(KEY_KILLAURA_CONE, Math.max(20, Math.min(180, cone))).apply();
+        prefs.edit().putInt(KEY_KILLAURA_CONE, Math.max(30, Math.min(360, cone))).apply();
     }
 
     public int getKillauraReaction() {
-        return Math.max(0, Math.min(500, prefs.getInt(KEY_KILLAURA_REACTION, 150)));
+        return Math.max(0, Math.min(500, prefs.getInt(KEY_KILLAURA_REACTION, 0)));
     }
 
     public void setKillauraReaction(int ms) {
         prefs.edit().putInt(KEY_KILLAURA_REACTION, Math.max(0, Math.min(500, ms))).apply();
+    }
+
+    public float getKillauraDistance() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_DISTANCE, 3.0f), 2.0f, 4.0f);
+    }
+
+    public void setKillauraDistance(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_DISTANCE, clampF(value, 2.0f, 4.0f)).apply();
+    }
+
+    public float getKillauraTargetRange() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_TARGET_RANGE, 3.5f), 2.0f, 6.0f);
+    }
+
+    public void setKillauraTargetRange(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_TARGET_RANGE, clampF(value, 2.0f, 6.0f)).apply();
+    }
+
+    public int getKillauraRotationMode() {
+        return Math.max(0, Math.min(3, prefs.getInt(KEY_KILLAURA_ROT_MODE, 2)));
+    }
+
+    public void setKillauraRotationMode(int value) {
+        prefs.edit().putInt(KEY_KILLAURA_ROT_MODE, Math.max(0, Math.min(3, value))).apply();
+    }
+
+    public int getKillauraRotationSpeed() {
+        return Math.max(1, Math.min(1440, prefs.getInt(KEY_KILLAURA_ROT_SPEED, 720)));
+    }
+
+    public void setKillauraRotationSpeed(int value) {
+        prefs.edit().putInt(KEY_KILLAURA_ROT_SPEED, Math.max(1, Math.min(1440, value))).apply();
+    }
+
+    public int getKillauraAttackTarget() {
+        return Math.max(0, Math.min(1, prefs.getInt(KEY_KILLAURA_ATTACK_TARGET, 0)));
+    }
+
+    public void setKillauraAttackTarget(int value) {
+        prefs.edit().putInt(KEY_KILLAURA_ATTACK_TARGET, Math.max(0, Math.min(1, value))).apply();
+    }
+
+    public float getKillauraHitExpand() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_HIT_EXPAND, 0.2f), 0.0f, 0.5f);
+    }
+
+    public void setKillauraHitExpand(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_HIT_EXPAND, clampF(value, 0.0f, 0.5f)).apply();
+    }
+
+    public float getKillauraCpsMin() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_CPS_MIN, 8.0f), 1.0f, 15.0f);
+    }
+
+    public void setKillauraCpsMin(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_CPS_MIN, clampF(value, 1.0f, 15.0f)).apply();
+    }
+
+    public float getKillauraCpsMax() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_CPS_MAX, 12.0f), 1.0f, 20.0f);
+    }
+
+    public void setKillauraCpsMax(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_CPS_MAX, clampF(value, 1.0f, 20.0f)).apply();
+    }
+
+    public float getKillauraAimNoise() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_AIM_NOISE, 0.3f), 0.0f, 5.0f);
+    }
+
+    public void setKillauraAimNoise(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_AIM_NOISE, clampF(value, 0.0f, 5.0f)).apply();
+    }
+
+    public float getKillauraMissChance() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_MISS_CHANCE, 0.0f), 0.0f, 20.0f);
+    }
+
+    public void setKillauraMissChance(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_MISS_CHANCE, clampF(value, 0.0f, 20.0f)).apply();
+    }
+
+    public float getKillauraLockBreakDistance() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_LOCK_BREAK, 10.0f), 1.0f, 20.0f);
+    }
+
+    public void setKillauraLockBreakDistance(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_LOCK_BREAK, clampF(value, 1.0f, 20.0f)).apply();
+    }
+
+    public boolean isKillauraWallCheck() {
+        return prefs.getBoolean(KEY_KILLAURA_WALL_CHECK, true);
+    }
+
+    public void setKillauraWallCheck(boolean value) {
+        prefs.edit().putBoolean(KEY_KILLAURA_WALL_CHECK, value).apply();
+    }
+
+    public boolean isKillauraOnlyCrit() {
+        return prefs.getBoolean(KEY_KILLAURA_ONLY_CRIT, true);
+    }
+
+    public void setKillauraOnlyCrit(boolean value) {
+        prefs.edit().putBoolean(KEY_KILLAURA_ONLY_CRIT, value).apply();
+    }
+
+    public float getKillauraCritMinGap() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_CRIT_GAP, 80.0f), 50.0f, 600.0f);
+    }
+
+    public void setKillauraCritMinGap(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_CRIT_GAP, clampF(value, 50.0f, 600.0f)).apply();
+    }
+
+    public boolean isKillauraCritPrecise() {
+        return prefs.getBoolean(KEY_KILLAURA_CRIT_PRECISE, true);
+    }
+
+    public void setKillauraCritPrecise(boolean value) {
+        prefs.edit().putBoolean(KEY_KILLAURA_CRIT_PRECISE, value).apply();
+    }
+
+    public float getKillauraCritFallGate() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_CRIT_GATE, -0.15f), -0.5f, -0.001f);
+    }
+
+    public void setKillauraCritFallGate(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_CRIT_GATE, clampF(value, -0.5f, -0.001f)).apply();
+    }
+
+    public float getKillauraCritMinFall() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_CRIT_MIN_FALL, 0.08f), 0.0f, 1.0f);
+    }
+
+    public void setKillauraCritMinFall(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_CRIT_MIN_FALL, clampF(value, 0.0f, 1.0f)).apply();
+    }
+
+    public boolean isKillauraHumanize() {
+        return prefs.getBoolean(KEY_KILLAURA_HUMANIZE, true);
+    }
+
+    public void setKillauraHumanize(boolean value) {
+        prefs.edit().putBoolean(KEY_KILLAURA_HUMANIZE, value).apply();
+    }
+
+    public float getKillauraAttackSkipChance() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_SKIP, 5.0f), 0.0f, 40.0f);
+    }
+
+    public void setKillauraAttackSkipChance(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_SKIP, clampF(value, 0.0f, 40.0f)).apply();
+    }
+
+    public float getKillauraCritGateJitter() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_GATE_JITTER, 0.02f), 0.0f, 0.1f);
+    }
+
+    public void setKillauraCritGateJitter(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_GATE_JITTER, clampF(value, 0.0f, 0.1f)).apply();
+    }
+
+    public float getKillauraAimTremor() {
+        return clampF(prefs.getFloat(KEY_KILLAURA_AIM_TREMOR, 0.02f), 0.0f, 0.1f);
+    }
+
+    public void setKillauraAimTremor(float value) {
+        prefs.edit().putFloat(KEY_KILLAURA_AIM_TREMOR, clampF(value, 0.0f, 0.1f)).apply();
+    }
+
+    public boolean isKillauraPauseInGui() {
+        return prefs.getBoolean(KEY_KILLAURA_PAUSE_GUI, true);
+    }
+
+    public void setKillauraPauseInGui(boolean value) {
+        prefs.edit().putBoolean(KEY_KILLAURA_PAUSE_GUI, value).apply();
+    }
+
+    private static float clampF(float value, float min, float max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     public boolean isAimAssistRotationRecording() {

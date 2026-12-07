@@ -107,11 +107,14 @@ int64_t steadyMsNow() {
 }
 
 void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
+  // Killaura owns the whole packet when active: exact script spoof + attack.
+  const bool killauraHandled =
+      packet && AimAssist::instance().handleKillauraPacket(packet);
   const bool silentRaw = g_silentAimActive.load(std::memory_order_relaxed);
   const int64_t silentSetAt = g_silentAimSetMs.load(std::memory_order_relaxed);
   const bool silentFresh =
       silentRaw && steadyMsNow() - silentSetAt <= 250;
-  if (packet && silentFresh) {
+  if (!killauraHandled && packet && silentFresh) {
     // Silent aim: write the aim rotation into the outgoing packet only. The
     // local camera/actor rotation is untouched, so the user sees nothing, but
     // the server receives the rotation the attack is aligned with.
@@ -170,7 +173,7 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
       g_silentAimWriteMs.store(steadyMsNow(), std::memory_order_relaxed);
     }
   }
-  if (packet && combatstate::sprintSuppressed()) {
+  if (!killauraHandled && packet && combatstate::sprintSuppressed()) {
     auto *bits = reinterpret_cast<uint64_t *>(
         static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
     auto clearBit = [bits](int bit) {

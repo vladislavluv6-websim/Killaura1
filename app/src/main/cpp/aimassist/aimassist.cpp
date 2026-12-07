@@ -112,6 +112,19 @@ Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetKilla
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetKillauraProfile(
+    JNIEnv *env, jclass, jfloatArray values) {
+  if (!values) return;
+  const jsize count = env->GetArrayLength(values);
+  jfloat *raw = env->GetFloatArrayElements(values, nullptr);
+  if (raw) {
+    aimbot::AimAssist::instance().setKillauraProfile(
+        reinterpret_cast<const float *>(raw), static_cast<int>(count));
+    env->ReleaseFloatArrayElements(values, raw, JNI_ABORT);
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetRotationRecording(
     JNIEnv *, jclass, jboolean enabled) {
   aimbot::AimAssist::instance().setRotationRecording(enabled == JNI_TRUE);

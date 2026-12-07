@@ -9,6 +9,7 @@ import org.levimc.launcher.R;
 import org.levimc.launcher.core.mods.ModManager;
 import org.levimc.launcher.core.mods.inbuilt.manager.InbuiltModManager;
 import org.levimc.launcher.core.mods.inbuilt.model.ModIds;
+import org.levimc.launcher.core.mods.inbuilt.overlay.InbuiltOverlayManager;
 import org.levimc.launcher.core.mods.inbuilt.nativemod.AimAssistMod;
 import org.levimc.launcher.core.mods.inbuilt.nativemod.EspMod;
 import org.levimc.launcher.core.versions.GameVersion;
@@ -34,8 +35,11 @@ public class AimAssistOverlay extends BaseOverlayButton {
         AimAssistMod.setWallCheck(manager.isAimAssistWallCheck());
         AimAssistMod.setIgnoreInvisible(manager.isAimAssistIgnoreInvisible());
         AimAssistMod.setKillaura(manager.isAimAssistKillaura());
-        AimAssistMod.setOnlyCrit(manager.isAimAssistKillaura()
-                || manager.isTriggerBotOnlyCrit());
+        if (manager.isAimAssistKillaura()) {
+            InbuiltOverlayManager.applyKillauraProfile(manager);
+        }
+        AimAssistMod.setOnlyCrit((manager.isAimAssistKillaura()
+                && manager.isKillauraOnlyCrit()) || manager.isTriggerBotOnlyCrit());
         AimAssistMod.setTargetPlayers(manager.isAimAssistTargetPlayers());
         AimAssistMod.setTargetMobs(manager.isAimAssistTargetMobs());
         AimAssistMod.setMaxSpeed(manager.getAimAssistMaxSpeed());

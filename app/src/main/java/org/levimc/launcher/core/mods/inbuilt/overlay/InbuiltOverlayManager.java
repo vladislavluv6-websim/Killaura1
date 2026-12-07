@@ -332,6 +332,36 @@ public class InbuiltOverlayManager {
         refreshRuntimeVisibility();
     }
 
+    public static void applyKillauraProfile(InbuiltModManager manager) {
+        if (manager == null) return;
+        float[] v = new float[]{
+                manager.getKillauraDistance(),
+                manager.getKillauraTargetRange(),
+                manager.getKillauraCone(),
+                manager.getKillauraRotationMode(),
+                manager.getKillauraRotationSpeed(),
+                manager.getKillauraAttackTarget(),
+                manager.getKillauraHitExpand(),
+                manager.getKillauraCpsMin(),
+                manager.getKillauraCpsMax(),
+                manager.getKillauraAimNoise(),
+                manager.getKillauraMissChance(),
+                manager.getKillauraLockBreakDistance(),
+                manager.isKillauraWallCheck() ? 1.0f : 0.0f,
+                manager.isKillauraOnlyCrit() ? 1.0f : 0.0f,
+                manager.getKillauraCritMinGap(),
+                manager.isKillauraCritPrecise() ? 1.0f : 0.0f,
+                manager.getKillauraCritFallGate(),
+                manager.getKillauraCritMinFall(),
+                manager.isKillauraHumanize() ? 1.0f : 0.0f,
+                manager.getKillauraAttackSkipChance(),
+                manager.getKillauraCritGateJitter(),
+                manager.getKillauraAimTremor(),
+                manager.isKillauraPauseInGui() ? 1.0f : 0.0f
+        };
+        AimAssistMod.setKillauraProfile(v);
+    }
+
     public void handleModToggle(String modId, boolean enabled) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post(() -> handleModToggle(modId, enabled));
@@ -342,18 +372,18 @@ public class InbuiltOverlayManager {
             InbuiltModManager manager = InbuiltModManager.getInstance(activity);
             if (enabled) {
                 AimAssistMod.setKillaura(true);
-                AimAssistMod.setOnlyCrit(true);
-                AimAssistMod.setKillauraConeDeg(manager.getKillauraCone());
-                AimAssistMod.setKillauraReactionMs(manager.getKillauraReaction());
-                AimAssistMod.setRange(manager.getKillauraRange());
-                AimAssistMod.setTargetPlayers(manager.isAimAssistTargetPlayers());
-                AimAssistMod.setTargetMobs(manager.isAimAssistTargetMobs());
-                AimAssistMod.setBodyPart(manager.getAimAssistBodyPart());
-                AimAssistMod.setRandomAimPoint(manager.isAimAssistRandomPoint());
-                AimAssistMod.setWallCheck(true);
-                final float range = manager.getKillauraRange();
+                AimAssistMod.setOnlyCrit(manager.isKillauraOnlyCrit());
+                applyKillauraProfile(manager);
+                AimAssistMod.setTargetPlayers(true);
+                AimAssistMod.setTargetMobs(false);
+                final float range = manager.getKillauraDistance();
                 AimAssistMod.initializeAsync(ok -> {
-                    if (ok) AimAssistMod.setEnabled(true, range, 100.0f);
+                    if (ok) {
+                        AimAssistMod.setKillaura(true);
+                        AimAssistMod.setOnlyCrit(manager.isKillauraOnlyCrit());
+                        applyKillauraProfile(manager);
+                        AimAssistMod.setEnabled(true, range, 100.0f);
+                    }
                 });
             } else {
                 AimAssistMod.setKillaura(false);

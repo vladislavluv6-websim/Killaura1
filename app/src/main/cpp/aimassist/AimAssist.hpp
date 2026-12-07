@@ -165,12 +165,35 @@ struct Settings {
   bool neuralRotation = false;
   // Killaura: 360° auto-attack (ignore the FOV cone, attack the nearest target).
   bool killaura = false;
-  float killauraConeDeg = 90.0f;
-  float killauraReactionMs = 140.0f;
+  float killauraConeDeg = 120.0f;
+  float killauraReactionMs = 0.0f;
   // Killaura CPS window (script profile: 8..12 CPS). The onlyCrit gate below
   // is what actually limits hits while airborne.
   float killauraCpsMin = 8.0f;
   float killauraCpsMax = 12.0f;
+
+  // ------------------------------------------------------------
+  // Killaura20 v45.4.0 script profile (exact defaults)
+  // ------------------------------------------------------------
+  float killauraDistance = 3.0f;
+  float killauraTargetRange = 3.5f;
+  float killauraLockBreakDistance = 10.0f;
+  float killauraHitExpand = 0.2f;
+  float killauraAimNoise = 0.3f;
+  float killauraMissChance = 0.0f;
+  float killauraCritMinGapMs = 80.0f;
+  bool killauraCritPrecise = true;
+  float killauraCritFallGate = -0.15f;
+  float killauraCritMinFall = 0.08f;
+  float killauraCritGateJitter = 0.02f;
+  bool killauraAttackHumanize = true;
+  float killauraAttackSkipChance = 5.0f;
+  float killauraAimTremor = 0.02f;
+  bool killauraWallCheck = true;
+  bool killauraPauseInGui = true;
+  int killauraRotationMode = 2; // 0 None, 1 Normal, 2 Flick, 3 Legit
+  float killauraRotationSpeed = 720.0f;
+  bool killauraAttackTargetPurpose = false;
 
   // ------------------------------------------------------------
   // Only crit
@@ -289,8 +312,18 @@ public:
   void setRotationRecording(bool enabled);
   void setNeuralRotation(bool enabled);
   void setKillaura(bool enabled);
+  void setKillauraRange(float range);
+  void setKillauraTargetRange(float range);
+  // values[0..]: distance, targetRange, fov, rotMode, rotSpeed, attackTarget,
+  // hitExpand, cpsMin, cpsMax, aimNoise, missChance, lockBreak, wallCheck,
+  // onlyCrit, critMinGap, critPrecise, critFallGate, critMinFall, humanize,
+  // attackSkip, critGateJitter, aimTremor, pauseGui.
+  void setKillauraProfile(const float *values, int count);
   void setKillauraConeDeg(float deg);
   void setKillauraReactionMs(float ms);
+  // PlayerAuthInput packet hook. Returns true when the Killaura script path
+  // owns this packet (so the generic silent-aim path must not touch it).
+  bool handleKillauraPacket(void *packet);
   void setRotationPatternPath(const std::string &path);
   void setTouchActive(bool active);
   void notifyCameraLook();
@@ -317,6 +350,26 @@ private:
     bool valid = false;
   };
 
+  struct KaPending {
+    void *actor = nullptr;
+    Vec3 aimPoint{};
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    bool valid = false;
+  };
+
+  struct KaPattern {
+    void *actor = nullptr;
+    float anchorX = 0.0f;
+    float anchorZ = 0.0f;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    int64_t madeAt = 0;
+    int64_t duration = 0;
+    float slack = 0.0f;
+  };
+
   AimAssist() = default;
 
   bool isActive(const Settings &settings) const;
@@ -336,6 +389,21 @@ private:
   void updateTrigger(void *player, const Settings &settings,
                      const ViewAngles &view, const Vec3 &eye, float dt);
   void updateKillaura(void *player, const Settings &settings, float dt);
+  void kaUpdateCritState(void *player, const Settings &settings, int64_t now);
+  bool kaCritReady(const Settings &settings) const;
+  int kaCritLead(const Settings &settings) const;
+  float kaFallRoom(void *player) const;
+  bool kaCritWillLand(float room) const;
+  float kaReach(const Vec3 &eye, const Aabb &box) const;
+  float kaRayAabb(const Vec3 &eye, float yaw, float pitch,
+                  const Aabb &box, float expand) const;
+  bool kaWallBeforeHit(void *player, const Vec3 &eye, float yaw, float pitch,
+                       const Aabb &box, float expand) const;
+  Vec3 kaPatternPoint(void *actor, const Settings &settings, int64_t now);
+  void kaApplyClientRotation(void *player, const ViewAngles &current,
+                             const Settings &settings, float targetYaw,
+                             float targetPitch, float dist);
+  void kaReset();
   void applySmoothRotationInternal(float targetYaw, float targetPitch,
                                    float dt, const Settings &settings);
   void clearTarget();
@@ -456,11 +524,40 @@ private:
   float m_lastEyeY = 0.0f;
   int64_t m_lastEyeMs = 0;
   float m_vertVel = 0.0f;
+  float m_vertVelRaw = 0.0f;
   int64_t m_fallingSinceMs = 0;
   // Killaura crit: when sprint was forced off during the current descent.
   // Wait until at least two 20 Hz auth-input packets have gone out without
   // sprint, mirroring the script's offLead >= 2 gate.
   int64_t m_killauraSprintOffSinceMs = 0;
+
+  // ---- Killaura20 v45.4.0 script state ----
+  KaPending m_kaPending;
+  KaPattern m_kaPattern;
+  void *m_kaLockedTarget = nullptr;
+  float m_kaLastSentYaw = 0.0f;
+  bool m_kaLastSentYawInit = false;
+  int64_t m_kaNextAtkAt = 0;
+  int64_t m_kaLastCritAt = 0;
+  bool m_kaArmed = false;
+  int m_kaOffLead = -1;
+  bool m_kaSprintForcedOff = false;
+  bool m_kaCritDoneInAir = false;
+  bool m_kaCritOnGround = true;
+  float m_kaCritMotionY = 0.0f;
+  bool m_kaCritInWater = false;
+  bool m_kaCritOnLadder = false;
+  bool m_kaCritUpdated = false;
+  bool m_kaCritSprinting = false;
+  bool m_kaCritHasFallDistance = false;
+  float m_kaCritFallDistance = 0.0f;
+  float m_kaCritFallGate = -0.15f;
+  float m_kaCritMinFall = 0.08f;
+  bool m_kaGroundValid = false;
+  float m_kaGroundY = 0.0f;
+  int64_t m_kaLastCritSampleMs = 0;
+  int64_t m_kaLastTickMs = 0;
+  int64_t m_kaLastPacketMs = 0;
 
   // Сетевое формирование: бюджет поворота на тик 20 Гц.
   float m_tickAccumYaw = 0.0f;

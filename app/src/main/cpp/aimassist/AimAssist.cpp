@@ -167,6 +167,7 @@ void AimAssist::onEnable() {
 void AimAssist::onDisable() {
   m_enabled.store(false, std::memory_order_release);
   m_bridge.setSilentAim(false, 0.0f, 0.0f);
+  kaReset();
   clearTarget();
   m_velYaw = 0.0f;
   m_velPitch = 0.0f;
@@ -184,6 +185,7 @@ void AimAssist::onConfigLoad() {
   m_hasLocal = false;
   m_velYaw = 0.0f;
   m_velPitch = 0.0f;
+  kaReset();
   clearTarget();
 }
 
@@ -495,12 +497,53 @@ void AimAssist::setKillaura(bool enabled) {
   if (!enabled) {
     m_bridge.setSilentAim(false, 0.0f, 0.0f);
     m_killauraSprintOffSinceMs = 0;
+    kaReset();
   }
+}
+
+void AimAssist::setKillauraRange(float range) {
+  std::lock_guard<std::mutex> lock(m_settingsMutex);
+  m_settings.killauraDistance = clampf(range, 2.0f, 4.0f);
+}
+
+void AimAssist::setKillauraTargetRange(float range) {
+  std::lock_guard<std::mutex> lock(m_settingsMutex);
+  m_settings.killauraTargetRange = clampf(range, 2.0f, 6.0f);
 }
 
 void AimAssist::setKillauraConeDeg(float deg) {
   std::lock_guard<std::mutex> lock(m_settingsMutex);
-  m_settings.killauraConeDeg = clampf(deg, 10.0f, 360.0f);
+  m_settings.killauraConeDeg = clampf(deg, 30.0f, 360.0f);
+}
+
+void AimAssist::setKillauraProfile(const float *v, int count) {
+  if (!v || count < 23) return;
+  std::lock_guard<std::mutex> lock(m_settingsMutex);
+  m_settings.killauraDistance = clampf(v[0], 2.0f, 4.0f);
+  m_settings.killauraTargetRange = clampf(v[1], 2.0f, 6.0f);
+  m_settings.killauraConeDeg = clampf(v[2], 30.0f, 360.0f);
+  m_settings.killauraRotationMode =
+      static_cast<int>(clampf(v[3], 0.0f, 3.0f));
+  m_settings.killauraRotationSpeed = clampf(v[4], 1.0f, 1440.0f);
+  m_settings.killauraAttackTargetPurpose = v[5] >= 0.5f;
+  m_settings.killauraHitExpand = clampf(v[6], 0.0f, 0.5f);
+  m_settings.killauraCpsMin = clampf(v[7], 1.0f, 15.0f);
+  m_settings.killauraCpsMax =
+      clampf(v[8], m_settings.killauraCpsMin, 20.0f);
+  m_settings.killauraAimNoise = clampf(v[9], 0.0f, 5.0f);
+  m_settings.killauraMissChance = clampf(v[10], 0.0f, 20.0f);
+  m_settings.killauraLockBreakDistance = clampf(v[11], 1.0f, 20.0f);
+  m_settings.killauraWallCheck = v[12] >= 0.5f;
+  m_settings.onlyCrit = v[13] >= 0.5f;
+  m_settings.killauraCritMinGapMs = clampf(v[14], 50.0f, 600.0f);
+  m_settings.killauraCritPrecise = v[15] >= 0.5f;
+  m_settings.killauraCritFallGate = clampf(v[16], -0.5f, -0.001f);
+  m_settings.killauraCritMinFall = clampf(v[17], 0.0f, 1.0f);
+  m_settings.killauraAttackHumanize = v[18] >= 0.5f;
+  m_settings.killauraAttackSkipChance = clampf(v[19], 0.0f, 40.0f);
+  m_settings.killauraCritGateJitter = clampf(v[20], 0.0f, 0.1f);
+  m_settings.killauraAimTremor = clampf(v[21], 0.0f, 0.1f);
+  m_settings.killauraPauseInGui = v[22] >= 0.5f;
 }
 
 void AimAssist::setKillauraReactionMs(float ms) {
@@ -647,6 +690,7 @@ void AimAssist::updateVisual(float dt) {
     // to a different Level and may already be freed.
     m_lastLocalPlayer = player;
     clearTarget();
+    kaReset();
     m_bridge.setSilentAim(false, 0.0f, 0.0f);
     m_triggerSinceActor = nullptr;
     m_triggerSinceMs = 0;
@@ -703,8 +747,12 @@ void AimAssist::updateVisual(float dt) {
   // Решение — пересечение луча прицела с хитбоксом игрока/моба,
   // а не угол до цели, выбранной aim assist.
   // ---------------------------------------------------------------
-  const float actorRange =
+  float actorRange =
       std::max(settings.range, settings.triggerRange + 0.5f);
+  if (settings.killaura) {
+    actorRange = std::max(actorRange, settings.killauraTargetRange + 0.5f);
+    actorRange = std::max(actorRange, settings.killauraLockBreakDistance);
+  }
   if (settings.triggerBot || m_enabled.load(std::memory_order_acquire)) {
     // Aim assist needs a fresh list every frame for responsive acquisition.
     m_bridge.fillNearbyActors(player, actorRange, m_actors);
@@ -1429,123 +1477,593 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
 // ============================================================
 // Триггер: луч прицела против хитбоксов
 // ============================================================
+void AimAssist::kaReset() {
+  m_kaPending = {};
+  m_kaPattern = {};
+  m_kaLockedTarget = nullptr;
+  m_kaLastSentYaw = 0.0f;
+  m_kaLastSentYawInit = false;
+  m_kaNextAtkAt = 0;
+  m_kaLastCritAt = 0;
+  m_kaArmed = false;
+  m_kaOffLead = -1;
+  m_kaSprintForcedOff = false;
+  m_kaCritDoneInAir = false;
+  m_kaCritOnGround = true;
+  m_kaCritMotionY = 0.0f;
+  m_kaCritInWater = false;
+  m_kaCritOnLadder = false;
+  m_kaCritUpdated = false;
+  m_kaCritSprinting = false;
+  m_kaCritHasFallDistance = false;
+  m_kaCritFallDistance = 0.0f;
+  m_kaCritFallGate = -0.15f;
+  m_kaCritMinFall = 0.08f;
+  m_kaGroundValid = false;
+  m_kaGroundY = 0.0f;
+  m_kaLastCritSampleMs = 0;
+  m_kaLastTickMs = 0;
+  m_kaLastPacketMs = 0;
+}
+
+float AimAssist::kaReach(const Vec3 &eye, const Aabb &box) const {
+  const float cx = clampf(eye.x, box.min.x, box.max.x);
+  const float cy = clampf(eye.y, box.min.y, box.max.y);
+  const float cz = clampf(eye.z, box.min.z, box.max.z);
+  const float dx = eye.x - cx;
+  const float dy = eye.y - cy;
+  const float dz = eye.z - cz;
+  return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+float AimAssist::kaRayAabb(const Vec3 &eye, float yaw, float pitch,
+                           const Aabb &box, float expand) const {
+  const float yr = yaw * kDegToRad;
+  const float pr = pitch * kDegToRad;
+  const float cp = std::cos(pr);
+  const float d[3] = {-std::sin(yr) * cp, -std::sin(pr),
+                      std::cos(yr) * cp};
+  const float o[3] = {eye.x, eye.y, eye.z};
+  const float mn[3] = {box.min.x - expand, box.min.y - expand,
+                       box.min.z - expand};
+  const float mx[3] = {box.max.x + expand, box.max.y + expand,
+                       box.max.z + expand};
+  float t0 = 0.0f;
+  float t1 = 1.0e9f;
+  for (int k = 0; k < 3; ++k) {
+    if (std::fabs(d[k]) < 1e-9f) {
+      if (o[k] < mn[k] || o[k] > mx[k]) return 1.0e9f;
+      continue;
+    }
+    float a = (mn[k] - o[k]) / d[k];
+    float b = (mx[k] - o[k]) / d[k];
+    if (a > b) std::swap(a, b);
+    t0 = std::max(t0, a);
+    t1 = std::min(t1, b);
+    if (t0 > t1) return 1.0e9f;
+  }
+  return t0;
+}
+
+bool AimAssist::kaWallBeforeHit(void *player, const Vec3 &eye, float yaw,
+                                float pitch, const Aabb &box,
+                                float expand) const {
+  const float tHit = kaRayAabb(eye, yaw, pitch, box, expand);
+  if (tHit >= 1.0e8f) return true;
+  if (tHit < 0.1f) return false;
+  const float yr = yaw * kDegToRad;
+  const float pr = pitch * kDegToRad;
+  const float cp = std::cos(pr);
+  Vec3 hit{};
+  hit.x = eye.x - std::sin(yr) * cp * tHit;
+  hit.y = eye.y - std::sin(pr) * tHit;
+  hit.z = eye.z + std::cos(yr) * cp * tHit;
+  return !m_bridge.hasLineOfSight(player, eye, hit);
+}
+
+void AimAssist::kaUpdateCritState(void *player, const Settings &settings,
+                                  int64_t now) {
+  (void)settings;
+  if (!player) return;
+  Vec3 pos{};
+  Aabb box{};
+  const bool havePos = m_bridge.getPosition(player, pos);
+  const bool haveBox = m_bridge.getActorBounds(player, box);
+  const float feetY = haveBox ? box.min.y : (havePos ? pos.y : 0.0f);
+
+  const bool onGround = gameecs::hasOnGround(player);
+  m_kaCritOnGround = onGround;
+  m_kaCritMotionY =
+      std::isfinite(m_vertVelRaw) ? m_vertVelRaw / 20.0f : 0.0f;
+
+  gameecs::MoveInputState input{};
+  m_kaCritSprinting =
+      gameecs::readMoveInput(player, input) && input.sprinting;
+
+  if (onGround) {
+    m_kaGroundY = feetY;
+    m_kaGroundValid = true;
+    m_kaCritFallDistance = 0.0f;
+    m_kaCritHasFallDistance = true;
+  } else if (m_kaLastCritSampleMs != 0) {
+    const float elapsed = clampf(
+        static_cast<float>(now - m_kaLastCritSampleMs) / 1000.0f,
+        0.0f, 0.2f);
+    const float ticks = elapsed / 0.05f;
+    if (m_kaCritMotionY < 0.0f) {
+      m_kaCritFallDistance += -m_kaCritMotionY * ticks;
+    }
+    m_kaCritHasFallDistance = true;
+  } else {
+    m_kaCritHasFallDistance = false;
+  }
+
+  // The script probes the block at the player's feet for water/lava and
+  // ladders/vines. The native bridge has no block-name API; these flags stay
+  // false until such a probe is available.
+  m_kaCritInWater = false;
+  m_kaCritOnLadder = false;
+  m_kaCritUpdated = true;
+  m_kaLastCritSampleMs = now;
+}
+
+bool AimAssist::kaCritReady(const Settings &settings) const {
+  const float vyLimit = settings.killauraCritPrecise
+                            ? m_kaCritFallGate
+                            : 0.01f;
+  const float fall = (m_kaCritHasFallDistance ? m_kaCritFallDistance : 0.0f) +
+                     (m_kaCritMotionY < 0.0f ? -m_kaCritMotionY : 0.0f);
+  const bool fellEnough = !m_kaCritHasFallDistance ||
+                          fall >= m_kaCritMinFall;
+  return m_kaCritUpdated && !m_kaCritOnGround &&
+         m_kaCritMotionY <= vyLimit && fellEnough &&
+         !m_kaCritSprinting && !m_kaCritInWater && !m_kaCritOnLadder;
+}
+
+int AimAssist::kaCritLead(const Settings &settings) const {
+  if (!m_kaCritUpdated || m_kaCritOnGround || m_kaCritInWater ||
+      m_kaCritOnLadder) {
+    return 1000000;
+  }
+  const float vyLimit = settings.killauraCritPrecise
+                            ? m_kaCritFallGate
+                            : 0.01f;
+  float vy = m_kaCritMotionY;
+  float fall = m_kaCritHasFallDistance ? m_kaCritFallDistance : 0.0f;
+  for (int k = 0; k <= 9; ++k) {
+    const float post = fall + (vy < 0.0f ? -vy : 0.0f);
+    if (vy <= vyLimit &&
+        (!m_kaCritHasFallDistance || post >= m_kaCritMinFall)) {
+      return k;
+    }
+    fall = post;
+    vy = (vy - 0.08f) * 0.98f;
+    if (fall > 8.0f) break;
+  }
+  return 1000000;
+}
+
+float AimAssist::kaFallRoom(void *player) const {
+  if (!m_kaGroundValid || !player) return 0.0f;
+  Vec3 pos{};
+  if (!m_bridge.getPosition(player, pos)) return 0.0f;
+  return std::max(0.0f, pos.y - m_kaGroundY);
+}
+
+bool AimAssist::kaCritWillLand(float room) const {
+  if (!(room > 0.0f)) return false;
+  float vy = m_kaCritMotionY;
+  float drop = 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    drop += vy < 0.0f ? -vy : 0.0f;
+    vy = (vy - 0.08f) * 0.98f;
+  }
+  return drop >= room;
+}
+
+Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
+                               int64_t now) {
+  Aabb box{};
+  if (!m_bridge.getActorBounds(actor, box)) {
+    Vec3 pos{};
+    if (m_bridge.getPosition(actor, pos)) return pos;
+    return Vec3{};
+  }
+  const float cx = (box.min.x + box.max.x) * 0.5f;
+  const float cz = (box.min.z + box.max.z) * 0.5f;
+  bool rebuild = m_kaPattern.actor != actor;
+  if (!rebuild) {
+    const float dx = cx - m_kaPattern.anchorX;
+    const float dz = cz - m_kaPattern.anchorZ;
+    rebuild = std::sqrt(dx * dx + dz * dz) > m_kaPattern.slack ||
+              now - m_kaPattern.madeAt > m_kaPattern.duration;
+  }
+  if (rebuild) {
+    m_kaPattern.actor = actor;
+    m_kaPattern.anchorX = cx;
+    m_kaPattern.anchorZ = cz;
+    m_kaPattern.x =
+        cx + randomFloat(-0.5f, 0.5f) * (box.max.x - box.min.x) * 0.6f;
+    m_kaPattern.y =
+        box.min.y + (box.max.y - box.min.y) * randomFloat(0.4f, 0.8f);
+    m_kaPattern.z =
+        cz + randomFloat(-0.5f, 0.5f) * (box.max.z - box.min.z) * 0.6f;
+    m_kaPattern.madeAt = now;
+    m_kaPattern.duration = static_cast<int64_t>(randomFloat(1200.0f, 3000.0f));
+    m_kaPattern.slack = randomFloat(0.18f, 0.30f);
+  }
+  const float tremor = settings.killauraAttackHumanize
+                           ? settings.killauraAimTremor
+                           : 0.0f;
+  Vec3 point{};
+  point.x = m_kaPattern.x + randomFloat(-tremor, tremor);
+  point.y = m_kaPattern.y + randomFloat(-tremor, tremor);
+  point.z = m_kaPattern.z + randomFloat(-tremor, tremor);
+  return point;
+}
+
+void AimAssist::kaApplyClientRotation(void *player, const ViewAngles &current,
+                                      const Settings &settings, float targetYaw,
+                                      float targetPitch, float dist) {
+  (void)dist;
+  if (!player) return;
+  if (settings.killauraRotationMode == 2) {
+    const float dy = shortestDelta(current.yaw, targetYaw);
+    const float dp = targetPitch - current.pitch;
+    if (std::fabs(dy) > 0.0001f || std::fabs(dp) > 0.0001f) {
+      m_bridge.applyTurnDelta(player, -dp, dy);
+      m_localYaw.store(normalizeYaw(current.yaw + dy),
+                       std::memory_order_relaxed);
+      m_localPitch.store(clampf(current.pitch + dp, -89.9f, 89.9f),
+                         std::memory_order_relaxed);
+    }
+  } else if (settings.killauraRotationMode == 1 ||
+             settings.killauraRotationMode == 3) {
+    const float maxStep = settings.killauraRotationSpeed * 0.05f;
+    const float dy =
+        clampf(shortestDelta(current.yaw, targetYaw), -maxStep, maxStep);
+    const float dp =
+        clampf(targetPitch - current.pitch, -maxStep * 0.7f,
+               maxStep * 0.7f);
+    if (std::fabs(dy) > 0.0001f || std::fabs(dp) > 0.0001f) {
+      m_bridge.applyTurnDelta(player, -dp, dy);
+      m_localYaw.store(normalizeYaw(current.yaw + dy),
+                       std::memory_order_relaxed);
+      m_localPitch.store(clampf(current.pitch + dp, -89.9f, 89.9f),
+                         std::memory_order_relaxed);
+    }
+  }
+}
+
 void AimAssist::updateKillaura(void *player, const Settings &settings,
-                              float dt) {
+                               float dt) {
+  (void)dt;
   if (!player) return;
   const int64_t now = nowMs();
+
+  // movement_tick + input_tick at the game's 20 Hz cadence.
+  if (m_kaLastCritSampleMs != 0 &&
+      now - m_kaLastCritSampleMs < 45) {
+    return;
+  }
+  m_kaLastCritSampleMs = now;
+  m_kaLastTickMs = now;
+
+  const float gj = settings.killauraAttackHumanize
+                       ? settings.killauraCritGateJitter
+                       : 0.0f;
+  m_kaCritFallGate = clampf(
+      settings.killauraCritFallGate + randomFloat(-gj, gj),
+      -0.5f, -0.005f);
+  m_kaCritMinFall = settings.killauraCritMinFall;
+  kaUpdateCritState(player, settings, now);
+
+  if (m_kaArmed) {
+    ++m_kaOffLead;
+  } else if (settings.onlyCrit && !m_kaCritOnGround &&
+             m_kaPending.valid && m_kaPending.actor) {
+    Vec3 eye{};
+    const bool haveEye = m_bridge.getEyePosition(player, eye);
+    Aabb box{};
+    const bool haveBox =
+        m_bridge.getActorBounds(m_kaPending.actor, box);
+    const bool near = haveEye && haveBox &&
+                      kaReach(eye, box) <= settings.killauraDistance + 0.75f;
+    const int lead = near ? kaCritLead(settings) : -1;
+    const float room = near ? kaFallRoom(player) : 0.0f;
+    if (near && lead >= 0 && lead <= 3 &&
+        (!m_kaCritDoneInAir || room >= 1.6f) &&
+        !kaCritWillLand(room)) {
+      m_kaArmed = true;
+      m_kaOffLead = -1;
+    }
+  }
+
+  if (m_kaCritOnGround) {
+    m_kaCritDoneInAir = false;
+    if (m_kaArmed) {
+      m_kaArmed = false;
+      m_kaOffLead = -1;
+    }
+  }
+
+  // input_tick: keep sprint off while armed, restore after the hit.
+  if (m_kaArmed) {
+    gameecs::setMoveSprinting(player, false);
+    gameecs::setSprintingFlag(player, false);
+    m_kaSprintForcedOff = true;
+  } else if (m_kaSprintForcedOff) {
+    gameecs::setMoveSprinting(player, true);
+    gameecs::setSprintingFlag(player, true);
+    m_kaSprintForcedOff = false;
+  }
+
+  // tick: target selection.
   Vec3 eye{};
-  if (!m_bridge.getEyePosition(player, eye)) return;
-  m_eye = eye;
-  const float reach = settings.range + 0.6f;
-  void *best = nullptr;
-  float bestDist = 1e9f;
-  for (void *actor : m_actors) {
-    if (!actor || actor == player) continue;
-    const bool isPlayerActor = m_bridge.isPlayer(actor);
-    if (isPlayerActor ? !settings.targetPlayers : !settings.targetMobs) continue;
-    if (isPlayerActor && Esp::instance().isFriend(actor)) continue;
-    if (isPlayerActor && settings.antiBot &&
-        AntiBot::instance().isBot(actor)) {
-      continue;
-    }
-    if (settings.ignoreInvisible && isInvisible(actor)) continue;
+  if (!m_bridge.getEyePosition(player, eye)) {
     Vec3 pos{};
-    if (!m_bridge.getPosition(actor, pos)) continue;
-    const float dx = pos.x - eye.x;
-    const float dy = pos.y - eye.y;
-    const float dz = pos.z - eye.z;
-    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (distance > reach) continue;
-    if ((settings.visibleCheck || settings.antiCheatMode) &&
-        !m_bridge.hasLineOfSight(player, eye, pos)) {
-      continue;
+    if (!m_bridge.getPosition(player, pos)) return;
+    eye = {pos.x, pos.y + 1.62f, pos.z};
+  }
+  m_eye = eye;
+  const float curYaw = m_localYaw.load(std::memory_order_relaxed);
+  if (!m_kaLastSentYawInit) {
+    m_kaLastSentYaw = curYaw;
+    m_kaLastSentYawInit = true;
+  }
+
+  Aabb lockedBox{};
+  bool lockedValid = false;
+  if (m_kaLockedTarget) {
+    Aabb box{};
+    if (m_bridge.getActorBounds(m_kaLockedTarget, box) &&
+        gameecs::readHealth(m_kaLockedTarget) > 0.05f &&
+        !Esp::instance().isFriend(m_kaLockedTarget) &&
+        kaReach(eye, box) <= settings.killauraLockBreakDistance) {
+      lockedValid = true;
+      lockedBox = box;
+    } else {
+      m_kaLockedTarget = nullptr;
     }
-    if (distance < bestDist) {
-      bestDist = distance;
-      best = actor;
+  }
+
+  void *best = nullptr;
+  float bestDist = 1.0e9f;
+  Aabb bestBox{};
+  if (lockedValid) {
+    best = m_kaLockedTarget;
+    bestDist = kaReach(eye, lockedBox);
+    bestBox = lockedBox;
+  } else {
+    const float halfFov = settings.killauraConeDeg * 0.5f;
+    for (void *actor : m_actors) {
+      if (!actor || actor == player) continue;
+      if (!m_bridge.isPlayer(actor)) continue;
+      if (Esp::instance().isFriend(actor)) continue;
+      if (gameecs::readHealth(actor) <= 0.05f) continue;
+      Aabb box{};
+      if (!m_bridge.getActorBounds(actor, box)) continue;
+      const float d = kaReach(eye, box);
+      if (d > settings.killauraTargetRange) continue;
+      const float cx = (box.min.x + box.max.x) * 0.5f;
+      const float cz = (box.min.z + box.max.z) * 0.5f;
+      const float centerYaw =
+          normalizeYaw(std::atan2(-(cx - eye.x), cz - eye.z) * kRadToDeg);
+      if (std::fabs(shortestDelta(curYaw, centerYaw)) > halfFov) continue;
+      if (d < bestDist) {
+        bestDist = d;
+        best = actor;
+        bestBox = box;
+      }
     }
+    if (best) m_kaLockedTarget = best;
   }
 
   if (!best) {
-    m_bridge.setSilentAim(false, 0.0f, 0.0f);
-    m_triggerActor.store(nullptr, std::memory_order_release);
-    m_onTarget.store(false, std::memory_order_release);
-    m_triggerSinceActor = nullptr;
-    m_triggerSinceMs = 0;
-    m_lastAimActor = nullptr;
-    return;
-  }
-
-  m_triggerActor.store(best, std::memory_order_release);
-  m_onTarget.store(true, std::memory_order_release);
-
-  const Vec3 point = getTargetPoint(best, settings.targetBone, true);
-  const Angles aim = calculateAnglesToPoint(point);
-  // SILENT aura: only the outgoing PlayerAuthInput rotation is set to the
-  // target; the local camera never moves. The attack is then aligned on the
-  // server side, so it registers with no visible aiming.
-  m_bridge.setSilentAim(true, aim.pitch, aim.yaw);
-
-  if (m_triggerSinceActor != best) {
-    m_triggerSinceActor = best;
-    m_triggerSinceMs = now;
-    m_triggerDelayForTargetMs =
-        static_cast<int>(settings.killauraReactionMs) + randomInt(0, 60);
-  }
-  if (now - m_triggerSinceMs < m_triggerDelayForTargetMs) return;
-  if (m_nextAttackAtMs != 0 && now < m_nextAttackAtMs) return;
-
-  // "Every crit" profile: a Bedrock crit requires a non-sprinting player
-  // that is already falling. Clear sprint for the whole descent, not just
-  // on the hit frame, because the attack packet can be processed before the
-  // next auth-input tick. Then refuse to hit while rising/on ground.
-  const bool onGround = gameecs::hasOnGround(player);
-  const bool critReady = !settings.onlyCrit || isFallingForCrit(settings, now);
-  if (settings.onlyCrit && critReady) {
-    if (m_killauraSprintOffSinceMs == 0) {
-      m_killauraSprintOffSinceMs = now;
+    if (m_kaPending.valid && m_kaPending.actor) {
+      Aabb box{};
+      const bool ok = m_bridge.getActorBounds(m_kaPending.actor, box) &&
+                      gameecs::readHealth(m_kaPending.actor) > 0.05f &&
+                      kaReach(eye, box) <= settings.killauraLockBreakDistance;
+      if (!ok) m_kaPending.valid = false;
     }
-    combatstate::suppressSprint(180);
-    gameecs::setMoveSprinting(player, false);
-    gameecs::setSprintingFlag(player, false);
-  } else if (onGround || !critReady) {
-    m_killauraSprintOffSinceMs = 0;
-  }
-
-  if (!critReady) {
-    // Re-check soon; the fall window is short and must not be missed.
-    m_nextAttackAtMs = now + 15;
-    return;
-  }
-  if (settings.onlyCrit && m_killauraSprintOffSinceMs != 0 &&
-      now - m_killauraSprintOffSinceMs < 100) {
-    // Give the server two full 20 Hz input packets without sprint before
-    // claiming a critical hit.
-    m_nextAttackAtMs = now + 15;
     return;
   }
 
-  // Mirror the script's unconditional sprint reset on the hit tick too.
-  combatstate::suppressSprint(180);
-  gameecs::setMoveSprinting(player, false);
-  gameecs::setSprintingFlag(player, false);
+  const Vec3 aimPoint = kaPatternPoint(best, settings, now);
+  m_eye = eye;
+  const Angles aim = calculateAnglesToPoint(aimPoint);
+  const float targetYaw =
+      normalizeYaw(m_kaLastSentYaw + shortestDelta(m_kaLastSentYaw, aim.yaw));
+  const float targetPitch = aim.pitch;
 
-  if (m_bridge.attackActor(best, point)) {
-    // 8..12 CPS baseline, with a little jitter. The crit gate above can
-    // still delay the actual hit until the next descent.
-    const float cpsMin = clampf(settings.killauraCpsMin, 5.0f, 20.0f);
-    const float cpsMax = clampf(settings.killauraCpsMax, cpsMin, 20.0f);
-    int minInterval = static_cast<int>(1000.0f / cpsMax);
-    int maxInterval = static_cast<int>(1000.0f / cpsMin);
-    minInterval = std::max(60, minInterval);
-    maxInterval = std::max(minInterval + 1, maxInterval);
-    int interval = randomInt(minInterval, maxInterval);
-    interval += randomInt(-8, 12);
-    m_nextAttackAtMs = now + std::max(60, interval);
-    // The next crit in this descent must restart the two-packet sprint-off
-    // window (the script resets offLead on every hit).
-    m_killauraSprintOffSinceMs = 0;
+  m_kaPending.actor = best;
+  m_kaPending.aimPoint = aimPoint;
+  m_kaPending.yaw = targetYaw;
+  m_kaPending.pitch = targetPitch;
+  m_kaPending.valid = true;
+
+  if (bestDist <= settings.killauraDistance) {
+    ViewAngles current{};
+    if (m_bridge.getViewAngles(player, current)) {
+      kaApplyClientRotation(player, current, settings, targetYaw, targetPitch,
+                            bestDist);
+    }
   }
+}
+
+bool AimAssist::handleKillauraPacket(void *packet) {
+  if (!packet) return false;
+  const Settings settings = getSettings();
+  if (!settings.killaura ||
+      !m_enabled.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (!m_kaPending.valid || !m_kaPending.actor) return true;
+
+  void *player = m_bridge.getLocalPlayer();
+  if (!player) return true;
+  void *target = m_kaPending.actor;
+  Aabb box{};
+  if (!m_bridge.getActorBounds(target, box) ||
+      gameecs::readHealth(target) <= 0.05f ||
+      Esp::instance().isFriend(target)) {
+    m_kaPending.valid = false;
+    return true;
+  }
+
+  Vec3 eye{};
+  if (!m_bridge.getEyePosition(player, eye)) {
+    Vec3 pos{};
+    if (!m_bridge.getPosition(player, pos)) return true;
+    eye = {pos.x, pos.y + 1.62f, pos.z};
+  }
+  m_eye = eye;
+
+  const int64_t now = nowMs();
+  m_kaLastPacketMs = now;
+
+  const Angles aimNow = calculateAnglesToPoint(m_kaPending.aimPoint);
+  ViewAngles current{};
+  m_bridge.getViewAngles(player, current);
+  const float baseYaw = m_kaLastSentYawInit ? m_kaLastSentYaw : current.yaw;
+  const float yawNow =
+      normalizeYaw(baseYaw + shortestDelta(baseYaw, aimNow.yaw));
+
+  float noise = settings.killauraAimNoise;
+  if (settings.killauraAttackHumanize) {
+    noise *= randomFloat(0.6f, 1.5f);
+    if (randomFloat(0.0f, 1.0f) < 0.03f) {
+      noise += randomFloat(0.8f, 1.8f);
+    }
+  }
+  const float targetYaw =
+      normalizeYaw(yawNow + randomFloat(-noise, noise));
+  const float targetPitch =
+      clampf(aimNow.pitch + randomFloat(-noise * 0.7f, noise * 0.7f),
+             -89.9f, 89.9f);
+  m_kaPending.yaw = targetYaw;
+  m_kaPending.pitch = targetPitch;
+
+  auto *rot = reinterpret_cast<float *>(
+      static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
+  const float realYaw = rot[1];
+
+  const bool stripSprint =
+      (m_kaArmed && m_kaOffLead >= 0) ||
+      (settings.onlyCrit && kaCritReady(settings));
+  if (stripSprint) {
+    auto *bits = reinterpret_cast<uint64_t *>(
+        static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
+    auto clearBit = [bits](int bit) {
+      bits[bit >> 6] &= ~(1ULL << (bit & 63));
+    };
+    bits[26 >> 6] |= 1ULL << (26 & 63); // STOP_SPRINTING
+    clearBit(4);                        // SPRINT_DOWN
+    clearBit(20);                       // SPRINTING
+    clearBit(25);                       // START_SPRINTING
+  }
+
+  rot[0] = targetPitch;
+  rot[1] = targetYaw;
+  *reinterpret_cast<float *>(
+      static_cast<char *>(packet) + offsets::kPlayerAuthInputYHeadRot) =
+      targetYaw;
+  auto *interact = reinterpret_cast<float *>(
+      static_cast<char *>(packet) +
+      offsets::kPlayerAuthInputInteractRotation);
+  interact[0] = targetYaw;
+  interact[1] = targetPitch;
+
+  const float yawRad = targetYaw * kDegToRad;
+  const float pitchRad = targetPitch * kDegToRad;
+  const float cosPitch = std::cos(pitchRad);
+  auto *camera = reinterpret_cast<float *>(
+      static_cast<char *>(packet) +
+      offsets::kPlayerAuthInputCameraOrientation);
+  camera[0] = -std::sin(yawRad) * cosPitch;
+  camera[1] = -std::sin(pitchRad);
+  camera[2] = std::cos(yawRad) * cosPitch;
+
+  if (std::fabs(shortestDelta(targetYaw, realYaw)) > 2.0f) {
+    const float d = (realYaw - targetYaw) * kDegToRad;
+    const float c = std::cos(d);
+    const float sn = std::sin(d);
+    const uintptr_t moveOffsets[] = {
+        offsets::kPlayerAuthInputMove,
+        offsets::kPlayerAuthInputRawMoveVector,
+        offsets::kPlayerAuthInputAnalogMoveVector};
+    for (uintptr_t off : moveOffsets) {
+      auto *v = reinterpret_cast<float *>(static_cast<char *>(packet) + off);
+      const float x = v[0];
+      const float z = v[1];
+      v[0] = x * c - z * sn;
+      v[1] = x * sn + z * c;
+    }
+  }
+
+  m_kaLastSentYaw = targetYaw;
+  m_kaLastSentYawInit = true;
+
+  const float distNow = kaReach(eye, box);
+  if (distNow > settings.killauraDistance) return true;
+
+  const bool landed = gameecs::hasOnGround(player);
+  if (landed) {
+    m_kaCritDoneInAir = false;
+    if (m_kaArmed) {
+      m_kaArmed = false;
+      m_kaOffLead = -1;
+      m_kaSprintForcedOff = true;
+    }
+  }
+
+  if (settings.onlyCrit) {
+    if (!kaCritReady(settings) || m_kaOffLead < 2 || landed) return true;
+    const float gap =
+        settings.killauraCritMinGapMs * randomFloat(0.85f, 1.15f);
+    if (now - m_kaLastCritAt < gap) return true;
+    if (settings.killauraAttackHumanize &&
+        randomFloat(0.0f, 100.0f) < settings.killauraAttackSkipChance) {
+      m_kaLastCritAt = now;
+      return true;
+    }
+  } else {
+    if (now < m_kaNextAtkAt) return true;
+  }
+
+  if (settings.killauraWallCheck &&
+      kaWallBeforeHit(player, eye, targetYaw, targetPitch, box,
+                      settings.killauraHitExpand)) {
+    return true;
+  }
+
+  const float expand = settings.killauraHitExpand +
+                       (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
+  if (kaRayAabb(eye, targetYaw, targetPitch, box, expand) >= 1.0e8f) {
+    return true;
+  }
+
+  if (randomFloat(0.0f, 100.0f) < settings.killauraMissChance) {
+    m_kaNextAtkAt = now + 1000.0f /
+                              randomFloat(settings.killauraCpsMin,
+                                          settings.killauraCpsMax);
+    return true;
+  }
+
+  if (m_bridge.attackActor(target, m_kaPending.aimPoint)) {
+    m_kaNextAtkAt =
+        now + 1000.0f / randomFloat(settings.killauraCpsMin,
+                                    settings.killauraCpsMax);
+    if (settings.onlyCrit) {
+      m_kaLastCritAt = now;
+      m_kaArmed = false;
+      m_kaOffLead = -1;
+      m_kaSprintForcedOff = true;
+      m_kaCritDoneInAir = true;
+    }
+  }
+  return true;
 }
 
 void AimAssist::updateTrigger(void *player, const Settings &settings,
@@ -2476,10 +2994,12 @@ void AimAssist::updateVerticalMotion(float feetY, int64_t now) {
   const float dt = clampf(
       static_cast<float>(now - m_lastEyeMs) / 1000.0f, 0.001f, 0.10f);
   const float instant = (feetY - m_lastEyeY) / dt;
+  m_vertVelRaw = instant;
   // Респавн/телепорт/смена измерения — сбрасываем, иначе получим ложное
   // «падение» с огромной скоростью.
   if (std::fabs(instant) > 40.0f) {
     m_vertVel = 0.0f;
+    m_vertVelRaw = 0.0f;
     m_fallingSinceMs = 0;
   } else {
     const float alpha = clampf(dt / 0.07f, 0.0f, 1.0f);

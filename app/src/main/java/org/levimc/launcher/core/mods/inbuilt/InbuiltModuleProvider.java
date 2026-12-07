@@ -61,6 +61,28 @@ public final class InbuiltModuleProvider {
     private static final String CFG_KILLAURA_RANGE = "killaura_range";
     private static final String CFG_KILLAURA_CONE = "killaura_cone";
     private static final String CFG_KILLAURA_REACTION = "killaura_reaction";
+    private static final String CFG_KILLAURA_DISTANCE = "killaura_distance";
+    private static final String CFG_KILLAURA_TARGET_RANGE = "killaura_target_range";
+    private static final String CFG_KILLAURA_ROT_MODE = "killaura_rot_mode";
+    private static final String CFG_KILLAURA_ROT_SPEED = "killaura_rot_speed";
+    private static final String CFG_KILLAURA_ATTACK_TARGET = "killaura_attack_target";
+    private static final String CFG_KILLAURA_HIT_EXPAND = "killaura_hit_expand";
+    private static final String CFG_KILLAURA_CPS_MIN = "killaura_cps_min";
+    private static final String CFG_KILLAURA_CPS_MAX = "killaura_cps_max";
+    private static final String CFG_KILLAURA_AIM_NOISE = "killaura_aim_noise";
+    private static final String CFG_KILLAURA_MISS = "killaura_miss_chance";
+    private static final String CFG_KILLAURA_LOCK_BREAK = "killaura_lock_break";
+    private static final String CFG_KILLAURA_WALL_CHECK = "killaura_wall_check";
+    private static final String CFG_KILLAURA_ONLY_CRIT = "killaura_only_crit";
+    private static final String CFG_KILLAURA_CRIT_GAP = "killaura_crit_gap";
+    private static final String CFG_KILLAURA_CRIT_PRECISE = "killaura_crit_precise";
+    private static final String CFG_KILLAURA_CRIT_GATE = "killaura_crit_gate";
+    private static final String CFG_KILLAURA_CRIT_MIN_FALL = "killaura_crit_min_fall";
+    private static final String CFG_KILLAURA_HUMANIZE = "killaura_humanize";
+    private static final String CFG_KILLAURA_SKIP = "killaura_attack_skip";
+    private static final String CFG_KILLAURA_GATE_JITTER = "killaura_crit_gate_jitter";
+    private static final String CFG_KILLAURA_AIM_TREMOR = "killaura_aim_tremor";
+    private static final String CFG_KILLAURA_PAUSE_GUI = "killaura_pause_gui";
     private static final String CFG_AIM_ASSIST_ROT_RECORDING = "aim_assist_rot_recording";
     private static final String CFG_AIM_ASSIST_TARGET_PLAYERS = "aim_assist_target_players";
     private static final String CFG_AIM_ASSIST_TARGET_MOBS = "aim_assist_target_mobs";
@@ -386,21 +408,116 @@ public final class InbuiltModuleProvider {
         List<UnifiedMod.ConfigEntry> configs = new ArrayList<>();
 
         if (ModIds.KILLAURA.equals(modId)) {
-            configs.add(config(CFG_KILLAURA_RANGE,
-                    context.getString(R.string.mod_config_killaura_range),
-                    UnifiedMod.ConfigType.SLIDER_INT,
-                    "4", "3", "6",
-                    String.valueOf(manager.getKillauraRange())));
+            configs.add(config(CFG_KILLAURA_DISTANCE,
+                    context.getString(R.string.mod_config_killaura_distance),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "3.00", "2.00", "4.00",
+                    String.format(java.util.Locale.US, "%.2f", manager.getKillauraDistance())));
+            configs.add(config(CFG_KILLAURA_TARGET_RANGE,
+                    context.getString(R.string.mod_config_killaura_target_range),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "3.50", "2.00", "6.00",
+                    String.format(java.util.Locale.US, "%.2f", manager.getKillauraTargetRange())));
             configs.add(config(CFG_KILLAURA_CONE,
                     context.getString(R.string.mod_config_killaura_cone),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "90", "20", "180",
+                    "120", "30", "360",
                     String.valueOf(manager.getKillauraCone())));
-            configs.add(config(CFG_KILLAURA_REACTION,
-                    context.getString(R.string.mod_config_killaura_reaction),
+            configs.add(config(CFG_KILLAURA_ROT_MODE,
+                    context.getString(R.string.mod_config_killaura_rot_mode),
+                    UnifiedMod.ConfigType.RADIO,
+                    "2", "None,Normal,Flick,Legit", "",
+                    String.valueOf(manager.getKillauraRotationMode())));
+            configs.add(config(CFG_KILLAURA_ROT_SPEED,
+                    context.getString(R.string.mod_config_killaura_rot_speed),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "150", "0", "500",
-                    String.valueOf(manager.getKillauraReaction())));
+                    "720", "1", "1440",
+                    String.valueOf(manager.getKillauraRotationSpeed())));
+            configs.add(config(CFG_KILLAURA_ATTACK_TARGET,
+                    context.getString(R.string.mod_config_killaura_attack_target),
+                    UnifiedMod.ConfigType.RADIO,
+                    "0", "Vector,Purpose", "",
+                    String.valueOf(manager.getKillauraAttackTarget())));
+            configs.add(config(CFG_KILLAURA_HIT_EXPAND,
+                    context.getString(R.string.mod_config_killaura_hit_expand),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "0.20", "0.00", "0.50",
+                    String.format(java.util.Locale.US, "%.2f", manager.getKillauraHitExpand())));
+            configs.add(config(CFG_KILLAURA_CPS_MIN,
+                    context.getString(R.string.mod_config_killaura_cps_min),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "8.0", "1.0", "15.0",
+                    String.format(java.util.Locale.US, "%.1f", manager.getKillauraCpsMin())));
+            configs.add(config(CFG_KILLAURA_CPS_MAX,
+                    context.getString(R.string.mod_config_killaura_cps_max),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "12.0", "1.0", "20.0",
+                    String.format(java.util.Locale.US, "%.1f", manager.getKillauraCpsMax())));
+            configs.add(config(CFG_KILLAURA_AIM_NOISE,
+                    context.getString(R.string.mod_config_killaura_aim_noise),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "0.30", "0.00", "5.00",
+                    String.format(java.util.Locale.US, "%.2f", manager.getKillauraAimNoise())));
+            configs.add(config(CFG_KILLAURA_MISS,
+                    context.getString(R.string.mod_config_killaura_miss),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "0", "0", "20",
+                    String.format(java.util.Locale.US, "%.0f", manager.getKillauraMissChance())));
+            configs.add(config(CFG_KILLAURA_LOCK_BREAK,
+                    context.getString(R.string.mod_config_killaura_lock_break),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "10.0", "1.0", "20.0",
+                    String.format(java.util.Locale.US, "%.1f", manager.getKillauraLockBreakDistance())));
+            configs.add(config(CFG_KILLAURA_WALL_CHECK,
+                    context.getString(R.string.mod_config_killaura_wall_check),
+                    UnifiedMod.ConfigType.TOGGLE, "true", "", "",
+                    String.valueOf(manager.isKillauraWallCheck())));
+            configs.add(config(CFG_KILLAURA_ONLY_CRIT,
+                    context.getString(R.string.mod_config_killaura_only_crit),
+                    UnifiedMod.ConfigType.TOGGLE, "true", "", "",
+                    String.valueOf(manager.isKillauraOnlyCrit())));
+            configs.add(config(CFG_KILLAURA_CRIT_GAP,
+                    context.getString(R.string.mod_config_killaura_crit_gap),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "80", "50", "600",
+                    String.format(java.util.Locale.US, "%.0f", manager.getKillauraCritMinGap())));
+            configs.add(config(CFG_KILLAURA_CRIT_PRECISE,
+                    context.getString(R.string.mod_config_killaura_crit_precise),
+                    UnifiedMod.ConfigType.TOGGLE, "true", "", "",
+                    String.valueOf(manager.isKillauraCritPrecise())));
+            configs.add(config(CFG_KILLAURA_CRIT_GATE,
+                    context.getString(R.string.mod_config_killaura_crit_gate),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "-0.15", "-0.50", "-0.001",
+                    String.format(java.util.Locale.US, "%.3f", manager.getKillauraCritFallGate())));
+            configs.add(config(CFG_KILLAURA_CRIT_MIN_FALL,
+                    context.getString(R.string.mod_config_killaura_crit_min_fall),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "0.08", "0.00", "1.00",
+                    String.format(java.util.Locale.US, "%.2f", manager.getKillauraCritMinFall())));
+            configs.add(config(CFG_KILLAURA_HUMANIZE,
+                    context.getString(R.string.mod_config_killaura_humanize),
+                    UnifiedMod.ConfigType.TOGGLE, "true", "", "",
+                    String.valueOf(manager.isKillauraHumanize())));
+            configs.add(config(CFG_KILLAURA_SKIP,
+                    context.getString(R.string.mod_config_killaura_skip),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "5", "0", "40",
+                    String.format(java.util.Locale.US, "%.0f", manager.getKillauraAttackSkipChance())));
+            configs.add(config(CFG_KILLAURA_GATE_JITTER,
+                    context.getString(R.string.mod_config_killaura_gate_jitter),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "0.02", "0.00", "0.10",
+                    String.format(java.util.Locale.US, "%.3f", manager.getKillauraCritGateJitter())));
+            configs.add(config(CFG_KILLAURA_AIM_TREMOR,
+                    context.getString(R.string.mod_config_killaura_aim_tremor),
+                    UnifiedMod.ConfigType.SLIDER_FLOAT,
+                    "0.02", "0.00", "0.10",
+                    String.format(java.util.Locale.US, "%.3f", manager.getKillauraAimTremor())));
+            configs.add(config(CFG_KILLAURA_PAUSE_GUI,
+                    context.getString(R.string.mod_config_killaura_pause_gui),
+                    UnifiedMod.ConfigType.TOGGLE, "true", "", "",
+                    String.valueOf(manager.isKillauraPauseInGui())));
             configs.add(config(CFG_AIM_ASSIST_TARGET_PLAYERS,
                     context.getString(R.string.mod_config_aim_assist_target_players),
                     UnifiedMod.ConfigType.TOGGLE, "true", "", "",
@@ -1140,17 +1257,99 @@ public final class InbuiltModuleProvider {
             case CFG_AIM_ASSIST_KILLAURA:
                 manager.setAimAssistKillaura(parseBoolean(value));
                 break;
-            case CFG_KILLAURA_RANGE:
-                manager.setKillauraRange(parseInt(value, manager.getKillauraRange()));
-                AimAssistMod.setRange(manager.getKillauraRange());
+            case CFG_KILLAURA_DISTANCE:
+                manager.setKillauraDistance(parseFloat(value, manager.getKillauraDistance()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_TARGET_RANGE:
+                manager.setKillauraTargetRange(parseFloat(value, manager.getKillauraTargetRange()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
                 break;
             case CFG_KILLAURA_CONE:
                 manager.setKillauraCone(parseInt(value, manager.getKillauraCone()));
-                AimAssistMod.setKillauraConeDeg(manager.getKillauraCone());
+                InbuiltOverlayManager.applyKillauraProfile(manager);
                 break;
-            case CFG_KILLAURA_REACTION:
-                manager.setKillauraReaction(parseInt(value, manager.getKillauraReaction()));
-                AimAssistMod.setKillauraReactionMs(manager.getKillauraReaction());
+            case CFG_KILLAURA_ROT_MODE:
+                manager.setKillauraRotationMode(parseInt(value, manager.getKillauraRotationMode()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_ROT_SPEED:
+                manager.setKillauraRotationSpeed(parseInt(value, manager.getKillauraRotationSpeed()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_ATTACK_TARGET:
+                manager.setKillauraAttackTarget(parseInt(value, manager.getKillauraAttackTarget()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_HIT_EXPAND:
+                manager.setKillauraHitExpand(parseFloat(value, manager.getKillauraHitExpand()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_CPS_MIN:
+                manager.setKillauraCpsMin(parseFloat(value, manager.getKillauraCpsMin()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_CPS_MAX:
+                manager.setKillauraCpsMax(parseFloat(value, manager.getKillauraCpsMax()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_AIM_NOISE:
+                manager.setKillauraAimNoise(parseFloat(value, manager.getKillauraAimNoise()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_MISS:
+                manager.setKillauraMissChance(parseFloat(value, manager.getKillauraMissChance()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_LOCK_BREAK:
+                manager.setKillauraLockBreakDistance(parseFloat(value, manager.getKillauraLockBreakDistance()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_WALL_CHECK:
+                manager.setKillauraWallCheck(parseBoolean(value));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_ONLY_CRIT:
+                manager.setKillauraOnlyCrit(parseBoolean(value));
+                AimAssistMod.setOnlyCrit(manager.isKillauraOnlyCrit()
+                        || manager.isTriggerBotOnlyCrit());
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_CRIT_GAP:
+                manager.setKillauraCritMinGap(parseFloat(value, manager.getKillauraCritMinGap()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_CRIT_PRECISE:
+                manager.setKillauraCritPrecise(parseBoolean(value));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_CRIT_GATE:
+                manager.setKillauraCritFallGate(parseFloat(value, manager.getKillauraCritFallGate()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_CRIT_MIN_FALL:
+                manager.setKillauraCritMinFall(parseFloat(value, manager.getKillauraCritMinFall()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_HUMANIZE:
+                manager.setKillauraHumanize(parseBoolean(value));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_SKIP:
+                manager.setKillauraAttackSkipChance(parseFloat(value, manager.getKillauraAttackSkipChance()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_GATE_JITTER:
+                manager.setKillauraCritGateJitter(parseFloat(value, manager.getKillauraCritGateJitter()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_AIM_TREMOR:
+                manager.setKillauraAimTremor(parseFloat(value, manager.getKillauraAimTremor()));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
+                break;
+            case CFG_KILLAURA_PAUSE_GUI:
+                manager.setKillauraPauseInGui(parseBoolean(value));
+                InbuiltOverlayManager.applyKillauraProfile(manager);
                 break;
             case CFG_AIM_ASSIST_TARGET_PLAYERS:
                 manager.setAimAssistTargetPlayers(parseBoolean(value));
@@ -1399,6 +1598,14 @@ public final class InbuiltModuleProvider {
     private static int parseInt(String value, int fallback) {
         try {
             return Integer.parseInt(value);
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
+    private static float parseFloat(String value, float fallback) {
+        try {
+            return Float.parseFloat(value);
         } catch (Exception ignored) {
             return fallback;
         }
