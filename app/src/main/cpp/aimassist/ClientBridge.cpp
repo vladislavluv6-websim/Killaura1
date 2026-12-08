@@ -158,8 +158,12 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
       auto *interact = reinterpret_cast<float *>(
           static_cast<char *>(packet) +
           offsets::kPlayerAuthInputInteractRotation);
-      interact[0] = yaw;
-      interact[1] = pitch;
+      // Both the look rotation and the interaction rotation serialise as
+      // (pitch, yaw). Writing yaw into the pitch slot made every silent-aim
+      // hit carry an impossible interaction direction and is a trivial
+      // anti-cheat signature.
+      interact[0] = pitch;
+      interact[1] = yaw;
       constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
       const float yawRad = yaw * kDegToRad;
       const float pitchRad = pitch * kDegToRad;

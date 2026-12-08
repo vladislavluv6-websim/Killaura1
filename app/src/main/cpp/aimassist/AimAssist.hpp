@@ -561,6 +561,9 @@ private:
   std::mutex m_kaAttackMutex;
   int64_t m_kaNextAtkAt = 0;
   int64_t m_kaLastCritAt = 0;
+  bool m_kaInputPulsePending = false;
+  int m_kaHitsSincePause = 0;
+  int m_kaPauseEvery = 7;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;
   bool m_kaCritDoneInAir = false;

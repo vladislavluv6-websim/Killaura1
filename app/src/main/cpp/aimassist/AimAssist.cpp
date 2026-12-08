@@ -1503,6 +1503,9 @@ void AimAssist::kaReset() {
   m_kaTickSprintRestorePending = false;
   m_kaNextAtkAt = 0;
   m_kaLastCritAt = 0;
+  m_kaInputPulsePending = false;
+  m_kaHitsSincePause = 0;
+  m_kaPauseEvery = 7;
   m_kaArmed = false;
   m_kaOffLead = -1;
   m_kaCritDoneInAir = false;
@@ -1725,15 +1728,23 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
     m_kaPattern.actor = actor;
     m_kaPattern.anchorX = cx;
     m_kaPattern.anchorZ = cz;
+    const float spanX = box.max.x - box.min.x;
+    const float spanY = box.max.y - box.min.y;
+    const float spanZ = box.max.z - box.min.z;
+    // Anchor the aim anywhere inside the box, not only near the centre. A
+    // quarter of the anchors deliberately hug an edge/corner so consecutive
+    // targets do not produce the same geometric hit distribution.
+    const bool edgeAnchor = randomFloat(0.0f, 1.0f) < 0.25f;
+    const float margin = edgeAnchor ? 0.08f : 0.22f;
     m_kaPattern.x =
-        cx + randomFloat(-0.5f, 0.5f) * (box.max.x - box.min.x) * 0.6f;
+        box.min.x + spanX * randomFloat(margin, 1.0f - margin);
     m_kaPattern.y =
-        box.min.y + (box.max.y - box.min.y) * randomFloat(0.4f, 0.8f);
+        box.min.y + spanY * randomFloat(0.20f, 0.84f);
     m_kaPattern.z =
-        cz + randomFloat(-0.5f, 0.5f) * (box.max.z - box.min.z) * 0.6f;
+        box.min.z + spanZ * randomFloat(margin, 1.0f - margin);
     m_kaPattern.madeAt = now;
-    m_kaPattern.duration = static_cast<int64_t>(randomFloat(1200.0f, 3000.0f));
-    m_kaPattern.slack = randomFloat(0.18f, 0.30f);
+    m_kaPattern.duration = static_cast<int64_t>(randomFloat(500.0f, 2200.0f));
+    m_kaPattern.slack = randomFloat(0.12f, 0.30f);
   }
   const float tremor = settings.killauraAttackHumanize
                            ? settings.killauraAimTremor
@@ -1969,7 +1980,9 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   if (!m_kaCritOnGround && m_kaCritSprinting &&
       m_kaSprintResetTicks == 0 && !m_kaTickSprintRestorePending) {
     if (kaReach(eye, bestBox) <= settings.killauraTargetRange) {
-      m_kaSprintResetTicks = 2;
+      m_kaSprintResetTicks =
+          1 + (randomFloat(0.0f, 1.0f) < 0.55f ? 1 : 0) +
+          (randomFloat(0.0f, 1.0f) < 0.15f ? 1 : 0);
     }
   }
 
@@ -2034,16 +2047,27 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const float spanX = box.max.x - box.min.x;
   const float spanY = box.max.y - box.min.y;
   const float spanZ = box.max.z - box.min.z;
-  const float jitterScale = settings.killauraAttackHumanize ? 1.0f : 0.55f;
-  const float jx = spanX * randomFloat(0.06f, 0.20f) * jitterScale;
-  const float jy = spanY * randomFloat(0.04f, 0.14f) * jitterScale;
-  const float jz = spanZ * randomFloat(0.06f, 0.20f) * jitterScale;
+  const float jitterScale = settings.killauraAttackHumanize ? 1.0f : 0.65f;
+  const float jx = spanX * randomFloat(0.12f, 0.38f) * jitterScale;
+  const float jy = spanY * randomFloat(0.06f, 0.30f) * jitterScale;
+  const float jz = spanZ * randomFloat(0.12f, 0.38f) * jitterScale;
   aimPoint.x = clampf(aimPoint.x + randomFloat(-jx, jx),
                       box.min.x + 0.01f, box.max.x - 0.01f);
   aimPoint.y = clampf(aimPoint.y + randomFloat(-jy, jy),
                       box.min.y + 0.01f, box.max.y - 0.01f);
   aimPoint.z = clampf(aimPoint.z + randomFloat(-jz, jz),
                       box.min.z + 0.01f, box.max.z - 0.01f);
+  if (randomFloat(0.0f, 1.0f) < 0.06f) {
+    // Occasional far edge/corner impact so the server never sees a stable
+    // centre-of-mass hit pattern.
+    float *px = randomFloat(0.0f, 1.0f) < 0.5f ? &aimPoint.x : &aimPoint.z;
+    const float lo = px == &aimPoint.x ? box.min.x : box.min.z;
+    const float hi = px == &aimPoint.x ? box.max.x : box.max.z;
+    *px = clampf(randomFloat(lo, hi), lo + 0.01f, hi - 0.01f);
+    aimPoint.y = clampf(randomFloat(box.min.y + 0.02f,
+                                   box.max.y - 0.02f),
+                        box.min.y + 0.01f, box.max.y - 0.01f);
+  }
   m_kaPending.aimPoint = aimPoint;
   const Angles aimNow = calculateAnglesToPoint(aimPoint);
   ViewAngles current{};
@@ -2053,8 +2077,12 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       normalizeYaw(baseYaw + shortestDelta(baseYaw, aimNow.yaw));
 
   float noise = settings.killauraAimNoise;
+  noise *= randomFloat(0.35f, 2.15f);
   if (settings.killauraAttackHumanize) {
-    noise *= randomFloat(0.55f, 1.65f);
+    noise *= randomFloat(0.60f, 1.80f);
+  }
+  if (randomFloat(0.0f, 1.0f) < 0.03f) {
+    noise += randomFloat(1.1f, 3.2f);
   }
 
   // Smooth Ornstein-Uhlenbeck aim noise: continuous hand drift instead of
@@ -2088,8 +2116,11 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   auto *interact = reinterpret_cast<float *>(
       static_cast<char *>(packet) +
       offsets::kPlayerAuthInputInteractRotation);
-  interact[0] = targetYaw;
-  interact[1] = targetPitch;
+  // Interaction rotation field order is (pitch, yaw). Swapping these makes
+  // the server see an impossible click direction even though the look
+  // rotation is valid.
+  interact[0] = targetPitch;
+  interact[1] = targetYaw;
 
   const float yawRad = targetYaw * kDegToRad;
   const float pitchRad = targetPitch * kDegToRad;
@@ -2141,8 +2172,8 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     if (!kaCritReady(settings) || landed) return true;
     // No deliberate skips: one crit per damage window, as soon as the jump
     // turns into a fall. Extra random delay only made the hit land late.
-    const float gap =
-        settings.killauraCritMinGapMs * randomFloat(0.80f, 1.20f);
+    float gap = settings.killauraCritMinGapMs * randomFloat(0.65f, 1.45f);
+    if (randomFloat(0.0f, 1.0f) < 0.08f) gap += randomFloat(90.0f, 260.0f);
     if (now - m_kaLastCritAt < gap) return true;
   } else {
     if (now < m_kaNextAtkAt) return true;
@@ -2160,10 +2191,36 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     return true;
   }
 
+  // Deliberate skipped swings are human: real players misclick or reset aim.
+  // Combine the configured skip chance with a small baseline so the cadence
+  // is never a perfect metronome.
+  const float baseSkip = settings.onlyCrit ? 4.0f : 9.0f;
+  const float skipChance =
+      clampf(settings.killauraAttackSkipChance + baseSkip, 0.0f, 45.0f);
+  if (randomFloat(0.0f, 100.0f) < skipChance) {
+    m_kaNextAtkAt = now + randomFloat(45.0f, 190.0f);
+    return true;
+  }
+
   if (randomFloat(0.0f, 100.0f) < settings.killauraMissChance) {
     m_kaNextAtkAt = now + 1000.0f /
                               randomFloat(settings.killauraCpsMin,
-                                          settings.killauraCpsMax);
+                                          settings.killauraCpsMax) *
+                              randomFloat(0.80f, 1.65f);
+    return true;
+  }
+
+  // Simulate the input edge that precedes a real tap: send a MissedSwing
+  // input frame on one packet, then attack on the following packet. This
+  // gives the server a human-like click/swing signal instead of a pure
+  // transaction appearing with no input history.
+  if (m_kaInputPulsePending) {
+    m_kaInputPulsePending = false;
+  } else if (randomFloat(0.0f, 1.0f) < 0.24f) {
+    auto *pulseBits = reinterpret_cast<uint64_t *>(
+        static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
+    pulseBits[39 >> 6] |= 1ULL << (39 & 63); // MISSED_SWING
+    m_kaInputPulsePending = true;
     return true;
   }
 
@@ -2265,10 +2322,19 @@ void AimAssist::processKillauraAttack() {
   }
 
   // Take the cooldown before calling the game so the packet thread cannot
-  // queue a second hit while this one is still executing.
-  m_kaNextAtkAt =
-      now + 1000.0f / randomFloat(settings.killauraCpsMin,
-                                  settings.killauraCpsMax);
+  // queue a second hit while this one is still executing. Randomise it well
+  // beyond the CPS range: humans burst and then pause, they never hit at an
+  // exact 1000/cps interval.
+  float delay = 1000.0f / randomFloat(settings.killauraCpsMin,
+                                      settings.killauraCpsMax);
+  delay *= randomFloat(0.72f, 1.42f);
+  if (randomFloat(0.0f, 1.0f) < 0.16f) delay *= randomFloat(0.58f, 0.80f);
+  if (++m_kaHitsSincePause >= m_kaPauseEvery) {
+    delay += randomFloat(220.0f, 760.0f);
+    m_kaHitsSincePause = 0;
+    m_kaPauseEvery = 4 + static_cast<int>(randomFloat(0.0f, 7.0f));
+  }
+  m_kaNextAtkAt = now + delay;
 
   const bool attacked = m_bridge.attackActor(request.actor, request.hit);
   if (!attacked) {
