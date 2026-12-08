@@ -324,6 +324,11 @@ public:
   // PlayerAuthInput packet hook. Returns true when the Killaura script path
   // owns this packet (so the generic silent-aim path must not touch it).
   bool handleKillauraPacket(void *packet);
+  // Server-side rotation commit for one LocalPlayer::normalTick. This is the
+  // native equivalent of ProtoHax rotationScheduler: the tick (travel, sprint,
+  // packet) runs on the aim angle, then the real camera angle is restored.
+  void prepareKillauraTick(void *player);
+  void finishKillauraTick(void *player);
   void setRotationPatternPath(const std::string &path);
   void setTouchActive(bool active);
   void notifyCameraLook();
@@ -401,9 +406,6 @@ private:
   bool kaWallBeforeHit(void *player, const Vec3 &eye, float yaw, float pitch,
                        const Aabb &box, float expand) const;
   Vec3 kaPatternPoint(void *actor, const Settings &settings, int64_t now);
-  void kaApplyClientRotation(void *player, const ViewAngles &current,
-                             const Settings &settings, float targetYaw,
-                             float targetPitch, float dist);
   void kaReset();
   void applySmoothRotationInternal(float targetYaw, float targetPitch,
                                    float dt, const Settings &settings);
@@ -540,11 +542,15 @@ private:
   bool m_kaLastSentYawInit = false;
   void *m_kaSpoofActor = nullptr;
   int m_kaSpoofPackets = 0;
-  int m_kaSettlePackets = 2;
   float m_kaNoiseYaw = 0.0f;
   float m_kaNoisePitch = 0.0f;
   int64_t m_kaNoiseAt = 0;
-  std::atomic<bool> m_kaResumeSprint{false};
+  int m_kaSprintResetTicks = 0;
+  bool m_kaTickRotationSaved = false;
+  ViewAngles m_kaTickSavedRotation{};
+  bool m_kaTickSprintCaptured = false;
+  bool m_kaTickSprintWas = false;
+  bool m_kaTickSprintRestorePending = false;
   struct KaAttackRequest {
     void *actor = nullptr;
     void *player = nullptr;

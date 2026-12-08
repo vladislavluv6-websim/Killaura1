@@ -1439,8 +1439,19 @@ void applySwingStyle(void *actor) {
 }
 
 void normalTickDetour(void *actor) {
+  const bool isLocal =
+      actor && actor == g_localPlayer.load(std::memory_order_relaxed);
+  // Commit the Killaura aim before travel/collision, like ProtoHax's
+  // rotationScheduler commit at the end of input_tick. The camera angle is
+  // restored right after normalTick, so the player's view does not move.
+  if (isLocal) {
+    AimAssist::instance().prepareKillauraTick(actor);
+  }
   if (g_normalTickOriginal) {
     g_normalTickOriginal(actor);
+  }
+  if (isLocal) {
+    AimAssist::instance().finishKillauraTick(actor);
   }
   static uint64_t s_tickCalls = 0;
   const uint64_t tickCall = ++s_tickCalls;
@@ -1450,7 +1461,7 @@ void normalTickDetour(void *actor) {
                     g_localPlayer.load(std::memory_order_relaxed));
   }
   // Тик локального игрока — 20 Гц. Сетевую синхронизацию делаем только здесь.
-  if (actor && actor == g_localPlayer.load(std::memory_order_relaxed)) {
+  if (isLocal) {
     applySwingStyle(actor);
     g_tickCount.fetch_add(1, std::memory_order_relaxed);
     if (aimbot::diagLogActive()) {
@@ -1695,6 +1706,14 @@ bool ClientBridge::setBodyYaw(void *player, float yaw) {
     return false;
   }
   rotation.yaw = yaw;
+  return writeRotationComponent(player, rotation);
+}
+
+bool ClientBridge::setViewAngles(void *player, float pitch, float yaw) {
+  if (!player) return false;
+  if (!std::isfinite(pitch) || !std::isfinite(yaw)) return false;
+  if (std::fabs(pitch) > 90.0f || std::fabs(yaw) > 100000.0f) return false;
+  const Rotation rotation{pitch, yaw};
   return writeRotationComponent(player, rotation);
 }
 

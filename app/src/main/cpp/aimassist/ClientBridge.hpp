@@ -62,6 +62,11 @@ public:
   // Синхронизирует body yaw, сохраняя текущий pitch компонента.
   bool setBodyYaw(void *player, float yaw);
 
+  // Прямая запись view-компонента без applyTurnDelta. Нужна для
+  // server-side rotation на один тик: камера восстанавливается сразу после
+  // normalTick, а игра успевает провести тик на этом угле.
+  bool setViewAngles(void *player, float pitch, float yaw);
+
   bool getPosition(void *actor, Vec3 &out) const;
   bool getActorAabb(void *actor, Aabb &out) const;
 

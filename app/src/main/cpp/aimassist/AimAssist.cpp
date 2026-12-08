@@ -1492,11 +1492,15 @@ void AimAssist::kaReset() {
   m_kaLastSentYawInit = false;
   m_kaSpoofActor = nullptr;
   m_kaSpoofPackets = 0;
-  m_kaSettlePackets = 2;
   m_kaNoiseYaw = 0.0f;
   m_kaNoisePitch = 0.0f;
   m_kaNoiseAt = 0;
-  m_kaResumeSprint.store(false, std::memory_order_release);
+  m_kaSprintResetTicks = 0;
+  m_kaTickRotationSaved = false;
+  m_kaTickSavedRotation = {};
+  m_kaTickSprintCaptured = false;
+  m_kaTickSprintWas = false;
+  m_kaTickSprintRestorePending = false;
   m_kaNextAtkAt = 0;
   m_kaLastCritAt = 0;
   m_kaArmed = false;
@@ -1741,37 +1745,77 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
   return point;
 }
 
-void AimAssist::kaApplyClientRotation(void *player, const ViewAngles &current,
-                                      const Settings &settings, float targetYaw,
-                                      float targetPitch, float dist) {
-  (void)dist;
+void AimAssist::prepareKillauraTick(void *player) {
+  m_kaTickRotationSaved = false;
+
   if (!player) return;
-  if (settings.killauraRotationMode == 2) {
-    const float dy = shortestDelta(current.yaw, targetYaw);
-    const float dp = targetPitch - current.pitch;
-    if (std::fabs(dy) > 0.0001f || std::fabs(dp) > 0.0001f) {
-      m_bridge.applyTurnDelta(player, -dp, dy);
-      m_localYaw.store(normalizeYaw(current.yaw + dy),
-                       std::memory_order_relaxed);
-      m_localPitch.store(clampf(current.pitch + dp, -89.9f, 89.9f),
-                         std::memory_order_relaxed);
+
+  const Settings settings = getSettings();
+  if (!settings.killaura || !m_enabled.load(std::memory_order_acquire)) {
+    if (m_kaTickSprintCaptured && m_kaTickSprintWas) {
+      gameecs::setMoveSprinting(player, true);
+      gameecs::setSprintingFlag(player, true);
     }
-  } else if (settings.killauraRotationMode == 1 ||
-             settings.killauraRotationMode == 3) {
-    const float maxStep = settings.killauraRotationSpeed * 0.05f;
-    const float dy =
-        clampf(shortestDelta(current.yaw, targetYaw), -maxStep, maxStep);
-    const float dp =
-        clampf(targetPitch - current.pitch, -maxStep * 0.7f,
-               maxStep * 0.7f);
-    if (std::fabs(dy) > 0.0001f || std::fabs(dp) > 0.0001f) {
-      m_bridge.applyTurnDelta(player, -dp, dy);
-      m_localYaw.store(normalizeYaw(current.yaw + dy),
-                       std::memory_order_relaxed);
-      m_localPitch.store(clampf(current.pitch + dp, -89.9f, 89.9f),
-                         std::memory_order_relaxed);
+    m_kaTickSprintCaptured = false;
+    m_kaTickSprintRestorePending = false;
+    m_kaSprintResetTicks = 0;
+    return;
+  }
+
+  // ProtoHax input_tick SprintIntent.NotSprint: two full ticks without sprint
+  // before a crit. Restore on the following tick, after this tick's packet has
+  // gone out, otherwise the packet would still carry sprint.
+  if (m_kaTickSprintRestorePending) {
+    if (m_kaTickSprintCaptured && m_kaTickSprintWas) {
+      gameecs::setMoveSprinting(player, true);
+      gameecs::setSprintingFlag(player, true);
+    }
+    m_kaTickSprintCaptured = false;
+    m_kaTickSprintRestorePending = false;
+  }
+
+  if (m_kaSprintResetTicks > 0) {
+    if (!m_kaTickSprintCaptured) {
+      gameecs::MoveInputState input{};
+      m_kaTickSprintWas =
+          gameecs::readMoveInput(player, input) && input.sprinting;
+      m_kaTickSprintCaptured = true;
+    }
+    gameecs::setMoveSprinting(player, false);
+    gameecs::setSprintingFlag(player, false);
+    --m_kaSprintResetTicks;
+    if (m_kaSprintResetTicks == 0) {
+      m_kaTickSprintRestorePending = true;
     }
   }
+
+  if (!m_kaPending.valid || !m_kaPending.actor) return;
+  if (!std::isfinite(m_kaPending.yaw) || !std::isfinite(m_kaPending.pitch)) {
+    return;
+  }
+
+  Aabb box{};
+  if (!m_bridge.getActorBounds(m_kaPending.actor, box)) return;
+  if (gameecs::readHealth(m_kaPending.actor) <= 0.05f) return;
+
+  ViewAngles saved{};
+  if (!m_bridge.getViewAngles(player, saved)) return;
+  if (!m_bridge.setViewAngles(player, m_kaPending.pitch, m_kaPending.yaw)) {
+    return;
+  }
+  m_kaTickSavedRotation = saved;
+  m_kaTickRotationSaved = true;
+}
+
+void AimAssist::finishKillauraTick(void *player) {
+  if (player && m_kaTickRotationSaved) {
+    m_bridge.setViewAngles(player, m_kaTickSavedRotation.pitch,
+                           m_kaTickSavedRotation.yaw);
+  }
+  m_kaTickRotationSaved = false;
+
+  // Sprint restore is deliberately delayed to the next prepareTick so the
+  // current tick's auth-input packet still reports sprint off (crit).
 }
 
 void AimAssist::updateKillaura(void *player, const Settings &settings,
@@ -1919,6 +1963,16 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   m_kaPending.pitch = targetPitch;
   m_kaPending.valid = true;
 
+  // Smart/OnlyCrit sprint reset, as in ProtoHax Killaura20: while falling and
+  // still sprinting, ask for two input ticks without sprint. The actual
+  // suppression happens in prepareKillauraTick() before the movement tick.
+  if (!m_kaCritOnGround && m_kaCritSprinting &&
+      m_kaSprintResetTicks == 0 && !m_kaTickSprintRestorePending) {
+    if (kaReach(eye, bestBox) <= settings.killauraTargetRange) {
+      m_kaSprintResetTicks = 2;
+    }
+  }
+
   // Camera stays fully under the player's control. Rotation is only written
   // into the outgoing PlayerAuthInput packet (silent aim), never applied to
   // the local view.
@@ -1932,18 +1986,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     return false;
   }
 
-  // The hit packet clears sprint to force a critical. The next packet must
-  // explicitly start sprinting again, otherwise the server sees a permanent
-  // sprint stop while the local player keeps moving at sprint speed.
-  if (m_kaResumeSprint.exchange(false, std::memory_order_acq_rel)) {
-    auto *resume = reinterpret_cast<uint64_t *>(
-        static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
-    resume[4 >> 6] |= 1ULL << (4 & 63);   // SPRINT_DOWN
-    resume[20 >> 6] |= 1ULL << (20 & 63); // SPRINTING
-    resume[25 >> 6] |= 1ULL << (25 & 63); // START_SPRINTING
-    resume[26 >> 6] &= ~(1ULL << (26 & 63));
-  }
-
   auto *rot = reinterpret_cast<float *>(
       static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
 
@@ -1955,7 +1997,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   if (m_kaSpoofActor != target) {
     m_kaSpoofActor = target;
     m_kaSpoofPackets = 0;
-    m_kaSettlePackets = randomInt(2, 3);
     m_kaNoiseYaw = 0.0f;
     m_kaNoisePitch = 0.0f;
     m_kaNoiseAt = 0;
@@ -2093,11 +2134,9 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     }
   }
 
-  // Let the spoofed rotation reach the server in at least one earlier auth
-  // packet before the attack transaction. Attacking in the same packet that
-  // first turns the view is the classic "rotation + hit" anti-cheat flag.
-  if (m_kaSpoofPackets < m_kaSettlePackets) return true;
-
+  // The rotation was committed before the movement tick (server-side), so
+  // the attack can ride this tick exactly as in ProtoHax Killaura20. Do not
+  // add a fixed rotation->hit settle: it is a recognizable artificial pattern.
   if (settings.onlyCrit) {
     if (!kaCritReady(settings) || landed) return true;
     // No deliberate skips: one crit per damage window, as soon as the jump
@@ -2151,10 +2190,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       clearBit(20);                       // SPRINTING
       clearBit(25);                       // START_SPRINTING
     }
-    // Left-click input for this tick. The transaction carries the damage;
-    // this flag makes the server see a real swing input instead of an
-    // attack that appeared from nowhere.
-    bits[39 >> 6] |= 1ULL << (39 & 63); // MISSED_SWING
     m_kaAttackRequest.actor = target;
     m_kaAttackRequest.player = player;
     m_kaAttackRequest.hit = m_kaPending.aimPoint;
@@ -2235,25 +2270,7 @@ void AimAssist::processKillauraAttack() {
       now + 1000.0f / randomFloat(settings.killauraCpsMin,
                                   settings.killauraCpsMax);
 
-  // Bedrock only awards a crit when the hit lands with sprint off. Pulse the
-  // local sprint state for this single attack call only. Normal hits never
-  // touch sprint: changing it on every hit desynchronised movement input.
-  const bool critHit = settings.onlyCrit;
-  gameecs::MoveInputState beforeAttack{};
-  bool sprintBefore = m_kaCritSprinting;
-  if (gameecs::readMoveInput(player, beforeAttack)) {
-    sprintBefore = beforeAttack.sprinting;
-  }
-  if (critHit && sprintBefore) {
-    gameecs::setMoveSprinting(player, false);
-    gameecs::setSprintingFlag(player, false);
-  }
   const bool attacked = m_bridge.attackActor(request.actor, request.hit);
-  if (critHit && sprintBefore) {
-    gameecs::setMoveSprinting(player, true);
-    gameecs::setSprintingFlag(player, true);
-    m_kaResumeSprint.store(true, std::memory_order_release);
-  }
   if (!attacked) {
     m_kaNextAtkAt = 0;
     return;
