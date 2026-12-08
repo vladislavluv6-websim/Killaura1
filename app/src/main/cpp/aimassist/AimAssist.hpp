@@ -552,14 +552,17 @@ private:
     void *player = nullptr;
     Vec3 hit{};
     int64_t atMs = 0;
+    bool crit = false;
   };
   KaAttackRequest m_kaAttackRequest;
   std::mutex m_kaAttackMutex;
   int64_t m_kaNextAtkAt = 0;
   int64_t m_kaLastCritAt = 0;
+  int64_t m_kaNextCritAt = 0;
   int m_kaJumpPulseTicks = 0;
   bool m_kaJumpReleasePending = false;
   int64_t m_kaJumpCooldownUntil = 0;
+  int64_t m_kaGroundHitAt = 0;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;
   bool m_kaCritDoneInAir = false;

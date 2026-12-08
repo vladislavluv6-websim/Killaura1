@@ -1497,10 +1497,12 @@ void AimAssist::kaReset() {
   m_kaTickSprintWas = false;
   m_kaTickSprintRestorePending = false;
   m_kaNextAtkAt = 0;
+  m_kaNextCritAt = 0;
   m_kaLastCritAt = 0;
   m_kaJumpPulseTicks = 0;
   m_kaJumpReleasePending = false;
   m_kaJumpCooldownUntil = 0;
+  m_kaGroundHitAt = 0;
   m_kaArmed = false;
   m_kaOffLead = -1;
   m_kaCritDoneInAir = false;
@@ -1971,8 +1973,21 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   if (settings.killauraAutoJump && settings.onlyCrit && m_kaCritOnGround &&
       !m_kaCritInWater && !m_kaCritOnLadder && bestDist <= 2.5f &&
       now >= m_kaJumpCooldownUntil && m_kaJumpPulseTicks == 0) {
-    m_kaJumpPulseTicks = 1;
-    m_kaJumpCooldownUntil = now + 350;
+    // Sometimes skip the jump on purpose and take a normal ground hit.
+    // Always critting every jump is the pattern that gets behavioural bans.
+    const bool groundMix =
+        settings.killauraAttackHumanize && now + 200 >= m_kaNextAtkAt &&
+        now - m_kaLastCritAt >= 320 &&
+        randomFloat(0.0f, 1.0f) < 0.28f;
+    if (groundMix) {
+      m_kaGroundHitAt = now + 100;
+      m_kaJumpCooldownUntil =
+          now + 450 + static_cast<int64_t>(randomFloat(0.0f, 100.0f));
+    } else {
+      m_kaJumpPulseTicks = 1;
+      m_kaJumpCooldownUntil =
+          now + 350 + static_cast<int64_t>(randomFloat(0.0f, 220.0f));
+    }
   }
 
   m_kaPending.actor = best;
@@ -2114,14 +2129,25 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   // The rotation was committed before the movement tick (server-side), so
   // the attack can ride this tick exactly as in ProtoHax Killaura20. Do not
   // add a fixed rotation->hit settle: it is a recognizable artificial pattern.
+  bool mixedNormalHit = false;
   if (settings.onlyCrit) {
-    if (!kaCritReady(settings) || landed) return true;
-    // No deliberate skips: one crit per damage window, as soon as the jump
-    // turns into a fall. Extra random delay only made the hit land late.
-    // 450 ms keeps the cadence near 2 hits/s while avoiding skipped jumps:
-    // a 600 ms gap sometimes expired after the next falling window opened.
-    constexpr float kCritDelayMs = 450.0f;
-    if (now - m_kaLastCritAt < kCritDelayMs) return true;
+    // Humans do not land a crit on every single jump forever. With
+    // humanize enabled, occasionally take a normal ground hit to break a
+    // suspicious 100%-crit pattern that gets behavioural bans after ~30-40
+    // hits. The hit still goes through the same aim/packet path.
+    if (landed && settings.killauraAttackHumanize && now <= m_kaGroundHitAt &&
+        now + 200 >= m_kaNextAtkAt && now - m_kaLastCritAt >= 320) {
+      mixedNormalHit = true;
+      m_kaGroundHitAt = 0;
+      m_kaJumpPulseTicks = 0;
+      m_kaJumpReleasePending = false;
+      m_kaJumpCooldownUntil = now + 450;
+    } else {
+      if (!kaCritReady(settings) || landed) return true;
+      // Randomised 480-620 ms crit window: still ~2 hits/s but not one
+      // exact millisecond value repeated for dozens of hits.
+      if (now < m_kaNextCritAt) return true;
+    }
   } else {
     if (now < m_kaNextAtkAt) return true;
   }
@@ -2162,7 +2188,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       return true;
     }
     // Script stripSprint(): the crit packet must not carry any sprint flag.
-    if (settings.onlyCrit) {
+    if (settings.onlyCrit && !mixedNormalHit) {
       auto *bits = reinterpret_cast<uint64_t *>(
           static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
       auto clearBit = [bits](int bit) {
@@ -2177,6 +2203,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaAttackRequest.player = player;
     m_kaAttackRequest.hit = m_kaPending.aimPoint;
     m_kaAttackRequest.atMs = now;
+    m_kaAttackRequest.crit = settings.onlyCrit && !mixedNormalHit;
   }
   return true;
 }
@@ -2257,13 +2284,15 @@ void AimAssist::processKillauraAttack() {
   }
 
   aimbot::diagLog(kTag,
-                  "ka hit vy=%.3f fall=%.3f room=%.2f",
+                  "ka hit vy=%.3f fall=%.3f room=%.2f crit=%d",
                   static_cast<double>(m_kaCritMotionY),
                   static_cast<double>(m_kaCritFallDistance),
-                  static_cast<double>(kaFallRoom(player)));
+                  static_cast<double>(kaFallRoom(player)), request.crit ? 1 : 0);
 
-  if (settings.onlyCrit) {
+  if (request.crit) {
     m_kaLastCritAt = now;
+    m_kaNextCritAt = now + 480 +
+                     static_cast<int64_t>(randomFloat(0.0f, 140.0f));
     m_kaArmed = false;
     m_kaOffLead = -1;
     m_kaCritDoneInAir = true;
