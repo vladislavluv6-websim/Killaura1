@@ -67,6 +67,7 @@ public class InbuiltModManager {
     private static final String KEY_KILLAURA_GATE_JITTER = "killaura_crit_gate_jitter";
     private static final String KEY_KILLAURA_AIM_TREMOR = "killaura_aim_tremor";
     private static final String KEY_KILLAURA_PAUSE_GUI = "killaura_pause_gui";
+    private static final String KEY_KILLAURA_MAGNET = "killaura_magnet";
     private static final String KEY_AIM_ASSIST_ROT_RECORDING = "aim_assist_rot_recording";
     private static final String KEY_AIM_ASSIST_TARGET_PLAYERS = "aim_assist_target_players";
     private static final String KEY_AIM_ASSIST_TARGET_MOBS = "aim_assist_target_mobs";
@@ -857,6 +858,14 @@ public class InbuiltModManager {
 
     public void setKillauraPauseInGui(boolean value) {
         prefs.edit().putBoolean(KEY_KILLAURA_PAUSE_GUI, value).apply();
+    }
+
+    public boolean isKillauraMagnet() {
+        return prefs.getBoolean(KEY_KILLAURA_MAGNET, false);
+    }
+
+    public void setKillauraMagnet(boolean value) {
+        prefs.edit().putBoolean(KEY_KILLAURA_MAGNET, value).apply();
     }
 
     private static float clampF(float value, float min, float max) {

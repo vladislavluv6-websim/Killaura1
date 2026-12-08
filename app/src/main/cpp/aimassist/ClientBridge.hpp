@@ -63,6 +63,8 @@ public:
   bool setBodyYaw(void *player, float yaw);
 
   bool getPosition(void *actor, Vec3 &out) const;
+  bool getVelocity(void *actor, Vec3 &out) const;
+  bool setVelocity(void *actor, const Vec3 &value);
   bool getActorAabb(void *actor, Aabb &out) const;
 
   // Хитбокс в мировых координатах. Если AABB не читается или не похож на

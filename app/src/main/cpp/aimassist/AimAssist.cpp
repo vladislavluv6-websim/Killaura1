@@ -544,6 +544,7 @@ void AimAssist::setKillauraProfile(const float *v, int count) {
   m_settings.killauraCritGateJitter = clampf(v[20], 0.0f, 0.1f);
   m_settings.killauraAimTremor = clampf(v[21], 0.0f, 0.1f);
   m_settings.killauraPauseInGui = v[22] >= 0.5f;
+  m_settings.killauraMagnet = count >= 24 && v[23] >= 0.5f;
 }
 
 void AimAssist::setKillauraReactionMs(float ms) {
@@ -1516,6 +1517,12 @@ void AimAssist::kaReset() {
   m_kaLastCritSampleMs = 0;
   m_kaLastTickMs = 0;
   m_kaLastPacketMs = 0;
+  m_kaUserMoving.store(false, std::memory_order_relaxed);
+  m_kaUserMoveMs.store(0, std::memory_order_relaxed);
+  m_kaMagnetApplied.store(false, std::memory_order_relaxed);
+  m_kaMagnetActor.store(nullptr, std::memory_order_relaxed);
+  m_kaMagnetDirX.store(0.0f, std::memory_order_relaxed);
+  m_kaMagnetDirZ.store(0.0f, std::memory_order_relaxed);
 }
 
 float AimAssist::kaReach(const Vec3 &eye, const Aabb &box) const {
@@ -1930,6 +1937,84 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   // the local view.
 }
 
+void AimAssist::updateKillauraMagnet(void *player) {
+  m_kaMagnetApplied.store(false, std::memory_order_relaxed);
+  m_kaMagnetActor.store(nullptr, std::memory_order_relaxed);
+  m_kaMagnetDirX.store(0.0f, std::memory_order_relaxed);
+  m_kaMagnetDirZ.store(0.0f, std::memory_order_relaxed);
+  if (!player) return;
+  const Settings settings = getSettings();
+  if (!settings.killaura || !settings.killauraMagnet ||
+      !m_enabled.load(std::memory_order_acquire)) {
+    return;
+  }
+  const int64_t now = nowMs();
+  if (!m_kaUserMoving.load(std::memory_order_relaxed) ||
+      now - m_kaUserMoveMs.load(std::memory_order_relaxed) > 150) {
+    return;
+  }
+  if (m_kaArmed || !m_bridge.isActorLive(player) ||
+      !gameecs::hasOnGround(player)) {
+    return;
+  }
+  if (gameecs::readHealth(player) <= 0.05f) return;
+
+  gameecs::MoveInputState input{};
+  if (gameecs::readMoveInput(player, input) && input.sneaking) return;
+
+  void *target = m_kaPending.valid ? m_kaPending.actor : m_kaLockedTarget;
+  if (!target || target == player || !m_bridge.isActorLive(target)) return;
+  if (Esp::instance().isFriend(target) ||
+      gameecs::readHealth(target) <= 0.05f) {
+    return;
+  }
+
+  Vec3 pos{};
+  Vec3 targetPos{};
+  Vec3 velocity{};
+  if (!m_bridge.getPosition(player, pos) ||
+      !m_bridge.getPosition(target, targetPos) ||
+      !m_bridge.getVelocity(player, velocity)) {
+    return;
+  }
+
+  const float dx = targetPos.x - pos.x;
+  const float dz = targetPos.z - pos.z;
+  const float dist = std::sqrt(dx * dx + dz * dz);
+  if (!std::isfinite(dist) || dist <= 0.0f ||
+      dist > settings.killauraLockBreakDistance) {
+    return;
+  }
+
+  constexpr float kStopDistance = 0.65f;
+  if (dist <= kStopDistance) {
+    const float horizontal2 = velocity.x * velocity.x + velocity.z * velocity.z;
+    if (horizontal2 > 0.0004f) {
+      velocity.x = 0.0f;
+      velocity.z = 0.0f;
+      m_bridge.setVelocity(player, velocity);
+    }
+    return;
+  }
+
+  const float currentSpeed =
+      std::sqrt(velocity.x * velocity.x + velocity.z * velocity.z);
+  float speed = std::max(currentSpeed, 0.20f);
+  speed = std::min(speed, dist - kStopDistance);
+  speed = std::max(speed, 0.06f);
+
+  velocity.x = dx / dist * speed;
+  velocity.z = dz / dist * speed;
+  if (!m_bridge.setVelocity(player, velocity)) return;
+  m_kaMagnetActor.store(target, std::memory_order_relaxed);
+  m_kaMagnetDirX.store(dx / dist, std::memory_order_relaxed);
+  m_kaMagnetDirZ.store(dz / dist, std::memory_order_relaxed);
+  m_kaMagnetApplied.store(true, std::memory_order_relaxed);
+
+  gameecs::setMoveSprinting(player, true);
+  gameecs::setSprintingFlag(player, true);
+}
+
 bool AimAssist::handleKillauraPacket(void *packet) {
   if (!packet) return false;
   const Settings settings = getSettings();
@@ -1937,6 +2022,18 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       !m_enabled.load(std::memory_order_acquire)) {
     return false;
   }
+
+  const auto *move = reinterpret_cast<const float *>(
+      static_cast<char *>(packet) + offsets::kPlayerAuthInputMove);
+  const auto *raw = reinterpret_cast<const float *>(
+      static_cast<char *>(packet) + offsets::kPlayerAuthInputRawMoveVector);
+  const float moveLen2 = move[0] * move[0] + move[1] * move[1];
+  const float rawLen2 = raw[0] * raw[0] + raw[1] * raw[1];
+  const float bestLen2 = std::max(moveLen2, rawLen2);
+  m_kaUserMoving.store(std::isfinite(bestLen2) && bestLen2 > 0.0025f,
+                       std::memory_order_relaxed);
+  m_kaUserMoveMs.store(nowMs(), std::memory_order_relaxed);
+
   if (!m_kaPending.valid || !m_kaPending.actor) return true;
 
   void *player = m_bridge.getLocalPlayer();
@@ -2041,6 +2138,26 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       const float z = v[1];
       v[0] = x * c - z * sn;
       v[1] = x * sn + z * c;
+    }
+  }
+
+  if (m_kaMagnetApplied.load(std::memory_order_relaxed) &&
+      m_kaMagnetActor.load(std::memory_order_relaxed) == target) {
+    const float dirX = m_kaMagnetDirX.load(std::memory_order_relaxed);
+    const float dirZ = m_kaMagnetDirZ.load(std::memory_order_relaxed);
+    const float dirLen2 = dirX * dirX + dirZ * dirZ;
+    if (std::isfinite(dirLen2) && dirLen2 > 0.25f) {
+      const float c = std::cos(yawRad);
+      const float sn = std::sin(yawRad);
+      const uintptr_t magnetMoveOffsets[] = {
+          offsets::kPlayerAuthInputMove,
+          offsets::kPlayerAuthInputRawMoveVector,
+          offsets::kPlayerAuthInputAnalogMoveVector};
+      for (uintptr_t off : magnetMoveOffsets) {
+        auto *v = reinterpret_cast<float *>(static_cast<char *>(packet) + off);
+        v[0] = dirX * c + dirZ * sn;
+        v[1] = -dirX * sn + dirZ * c;
+      }
     }
   }
 

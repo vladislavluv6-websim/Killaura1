@@ -1439,6 +1439,9 @@ void applySwingStyle(void *actor) {
 }
 
 void normalTickDetour(void *actor) {
+  if (actor && actor == g_localPlayer.load(std::memory_order_relaxed)) {
+    AimAssist::instance().updateKillauraMagnet(actor);
+  }
   if (g_normalTickOriginal) {
     g_normalTickOriginal(actor);
   }
@@ -1718,6 +1721,45 @@ bool ClientBridge::getPosition(void *actor, Vec3 &out) const {
   out.y = position[1];
   out.z = position[2];
   return true;
+}
+
+bool ClientBridge::getVelocity(void *actor, Vec3 &out) const {
+  if (!actor) return false;
+  const auto base = reinterpret_cast<uintptr_t>(actor);
+  uintptr_t stateVector = 0;
+  if (!safeRead(base + offsets::kActorStateVectorComponent, stateVector) ||
+      !isPlausiblePointer(stateVector)) {
+    return false;
+  }
+  float velocity[3]{};
+  if (!safeRead(stateVector + offsets::kStateVelocity, velocity)) {
+    return false;
+  }
+  if (!std::isfinite(velocity[0]) || !std::isfinite(velocity[1]) ||
+      !std::isfinite(velocity[2]) || std::fabs(velocity[0]) > 4.0f ||
+      std::fabs(velocity[1]) > 8.0f || std::fabs(velocity[2]) > 4.0f) {
+    return false;
+  }
+  out.x = velocity[0];
+  out.y = velocity[1];
+  out.z = velocity[2];
+  return true;
+}
+
+bool ClientBridge::setVelocity(void *actor, const Vec3 &value) {
+  if (!actor || !std::isfinite(value.x) || !std::isfinite(value.y) ||
+      !std::isfinite(value.z) || std::fabs(value.x) > 4.0f ||
+      std::fabs(value.y) > 8.0f || std::fabs(value.z) > 4.0f) {
+    return false;
+  }
+  const auto base = reinterpret_cast<uintptr_t>(actor);
+  uintptr_t stateVector = 0;
+  if (!safeRead(base + offsets::kActorStateVectorComponent, stateVector) ||
+      !isPlausiblePointer(stateVector)) {
+    return false;
+  }
+  float velocity[3] = {value.x, value.y, value.z};
+  return safeWrite(stateVector + offsets::kStateVelocity, velocity);
 }
 
 void ClientBridge::setSilentAim(bool active, float pitch, float yaw) {

@@ -151,6 +151,8 @@ inline constexpr uintptr_t kRenderMaterialGroupOffset = 32;
 inline constexpr uintptr_t kActorStateVectorComponent = 0x228;
 inline constexpr uintptr_t kActorAabbComponent = 0x230;
 inline constexpr uintptr_t kStatePosition = 0;
+inline constexpr uintptr_t kStatePreviousPosition = 12;
+inline constexpr uintptr_t kStateVelocity = 24;
 
 // Actor::mCategories (uint32).
 inline constexpr uintptr_t kActorCategories = 0x220;

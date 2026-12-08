@@ -191,6 +191,7 @@ struct Settings {
   float killauraAimTremor = 0.02f;
   bool killauraWallCheck = true;
   bool killauraPauseInGui = true;
+  bool killauraMagnet = false;
   int killauraRotationMode = 2; // 0 None, 1 Normal, 2 Flick, 3 Legit
   float killauraRotationSpeed = 720.0f;
   bool killauraAttackTargetPurpose = false;
@@ -257,6 +258,7 @@ public:
   void onDisable() override;
   void onTick() override;
   void onRender(float dt) override;
+  void updateKillauraMagnet(void *player);
   void onConfigLoad() override;
 
   // Публичный API из ТЗ.
@@ -548,6 +550,12 @@ private:
   KaAttackRequest m_kaAttackRequest;
   std::mutex m_kaAttackMutex;
   int64_t m_kaNextAtkAt = 0;
+  std::atomic<bool> m_kaUserMoving{false};
+  std::atomic<int64_t> m_kaUserMoveMs{0};
+  std::atomic<bool> m_kaMagnetApplied{false};
+  std::atomic<void *> m_kaMagnetActor{nullptr};
+  std::atomic<float> m_kaMagnetDirX{0.0f};
+  std::atomic<float> m_kaMagnetDirZ{0.0f};
   int64_t m_kaLastCritAt = 0;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;
