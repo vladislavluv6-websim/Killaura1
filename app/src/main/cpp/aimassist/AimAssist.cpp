@@ -1509,6 +1509,9 @@ void AimAssist::kaReset() {
   m_kaHoldScheduled = false;
   m_kaBiasYaw = 0.0f;
   m_kaBiasPitch = 0.0f;
+  m_kaAimOffsetYaw = 0.0f;
+  m_kaAimOffsetPitch = 0.0f;
+  m_kaAimOffsetUntil = 0;
   m_kaArmed = false;
   m_kaOffLead = -1;
   m_kaCritDoneInAir = false;
@@ -1738,14 +1741,14 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
     m_kaPattern.z =
         cz + randomFloat(-0.5f, 0.5f) * (box.max.z - box.min.z) * 0.8f;
     m_kaPattern.madeAt = now;
-    m_kaPattern.duration = static_cast<int64_t>(randomFloat(700.0f, 2400.0f));
-    m_kaPattern.slack = randomFloat(0.15f, 0.34f);
+    m_kaPattern.duration = static_cast<int64_t>(randomFloat(450.0f, 1900.0f));
+    m_kaPattern.slack = randomFloat(0.12f, 0.42f);
   }
   float tremor = 0.0f;
   if (settings.killauraAttackHumanize) {
     tremor = settings.killauraAimTremor * randomFloat(0.5f, 1.9f);
-    if (randomFloat(0.0f, 1.0f) < 0.06f) {
-      tremor += randomFloat(0.02f, 0.08f);
+    if (randomFloat(0.0f, 1.0f) < 0.12f) {
+      tremor += randomFloat(0.02f, 0.10f);
     }
   }
   Vec3 point{};
@@ -1856,15 +1859,15 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
 
   if (settings.killauraAttackHumanize) {
     m_kaBiasYaw = clampf(
-        m_kaBiasYaw * 0.82f + randomFloat(-0.55f, 0.55f), -2.5f, 2.5f);
+        m_kaBiasYaw * 0.82f + randomFloat(-0.70f, 0.70f), -4.0f, 4.0f);
     m_kaBiasPitch = clampf(
-        m_kaBiasPitch * 0.82f + randomFloat(-0.35f, 0.35f), -1.5f, 1.5f);
+        m_kaBiasPitch * 0.82f + randomFloat(-0.45f, 0.45f), -2.5f, 2.5f);
     // Rare visible correction/flick, like a hand readjusting.
     if (randomFloat(0.0f, 1.0f) < 0.05f) {
       m_kaBiasYaw = clampf(
-          m_kaBiasYaw + randomFloat(-3.5f, 3.5f), -4.5f, 4.5f);
+          m_kaBiasYaw + randomFloat(-5.0f, 5.0f), -7.0f, 7.0f);
       m_kaBiasPitch = clampf(
-          m_kaBiasPitch + randomFloat(-2.0f, 2.0f), -3.0f, 3.0f);
+          m_kaBiasPitch + randomFloat(-3.0f, 3.0f), -4.5f, 4.5f);
     }
   } else {
     m_kaBiasYaw = 0.0f;
@@ -2076,20 +2079,54 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     noise *= randomFloat(0.6f, 1.5f);
     if (randomFloat(0.0f, 1.0f) < 0.03f) noise += randomFloat(0.8f, 1.8f);
   }
-  const float biasYaw = settings.killauraAttackHumanize ? m_kaBiasYaw : 0.0f;
-  const float biasPitch =
-      settings.killauraAttackHumanize ? m_kaBiasPitch : 0.0f;
-  float targetYaw =
-      normalizeYaw(yawNow + biasYaw + randomFloat(-noise, noise));
-  float targetPitch =
-      clampf(aimNow.pitch + biasPitch +
-                 randomFloat(-noise * 0.7f, noise * 0.7f),
-             -89.9f, 89.9f);
+  const bool human = settings.killauraAttackHumanize;
+  const float biasYaw = human ? m_kaBiasYaw : 0.0f;
+  const float biasPitch = human ? m_kaBiasPitch : 0.0f;
+
+  // Per-hit aim offset: each hit lands 4-7 degrees off the exact point in a
+  // random direction, refreshed every 110-300 ms / after every attack.
+  if (human) {
+    if (now >= m_kaAimOffsetUntil) {
+      const float mag = randomFloat(4.0f, 7.0f);
+      const float dir = randomFloat(0.0f, 6.2831853f);
+      // Favour the tall axis: a 4-7 degree total shift stays inside the
+      // hitbox at range, unlike a purely horizontal offset.
+      m_kaAimOffsetYaw = std::cos(dir) * mag * 0.55f;
+      m_kaAimOffsetPitch = std::sin(dir) * mag * 0.85f;
+      m_kaAimOffsetUntil =
+          now + static_cast<int64_t>(randomFloat(110.0f, 300.0f));
+    }
+  } else {
+    m_kaAimOffsetYaw = 0.0f;
+    m_kaAimOffsetPitch = 0.0f;
+  }
+  const float offsetYaw = human ? m_kaAimOffsetYaw : 0.0f;
+  const float offsetPitch = human ? m_kaAimOffsetPitch : 0.0f;
+
+  const float validationExpand = settings.killauraHitExpand +
+                                 (settings.killauraAttackTargetPurpose ? 0.2f
+                                                                       : 0.0f);
+  float targetYaw = 0.0f;
+  float targetPitch = 0.0f;
+  // Keep the 4-7 degree offset when the ray still intersects the (expanded)
+  // hitbox; only shrink it for extreme range/edge cases so every jump hits.
+  for (float scale = 1.0f;; scale *= 0.55f) {
+    targetYaw = normalizeYaw(yawNow + biasYaw + offsetYaw * scale +
+                             randomFloat(-noise, noise));
+    targetPitch = clampf(aimNow.pitch + biasPitch + offsetPitch * scale +
+                             randomFloat(-noise * 0.7f, noise * 0.7f),
+                         -89.9f, 89.9f);
+    if (scale <= 0.05f ||
+        kaRayAabb(eye, targetYaw, targetPitch, box, validationExpand) <
+            1.0e8f) {
+      break;
+    }
+  }
 
   // Occasionally keep last packet's angle for one tick: a human reaction
   // lag / hand not moving at a perfectly constant rate.
-  if (settings.killauraAttackHumanize && m_kaLastSentYawInit &&
-      randomFloat(0.0f, 1.0f) < 0.06f) {
+  if (human && m_kaLastSentYawInit &&
+      randomFloat(0.0f, 1.0f) < 0.08f) {
     targetYaw = m_kaLastSentYaw;
     targetPitch = m_kaLastSentPitch;
   }
@@ -2103,12 +2140,12 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   float interactYaw = targetYaw;
   float interactPitch = targetPitch;
   if (settings.killauraAttackHumanize) {
-    headYaw = normalizeYaw(targetYaw + randomFloat(-2.5f, 2.5f) +
-                           (randomFloat(0.0f, 1.0f) < 0.08f
-                                ? randomFloat(-7.0f, 7.0f)
+    headYaw = normalizeYaw(targetYaw + randomFloat(-3.5f, 3.5f) +
+                           (randomFloat(0.0f, 1.0f) < 0.10f
+                                ? randomFloat(-10.0f, 10.0f)
                                 : 0.0f));
-    interactYaw = normalizeYaw(targetYaw + randomFloat(-1.2f, 1.2f));
-    interactPitch = clampf(targetPitch + randomFloat(-1.2f, 1.2f),
+    interactYaw = normalizeYaw(targetYaw + randomFloat(-2.0f, 2.0f));
+    interactPitch = clampf(targetPitch + randomFloat(-2.0f, 2.0f),
                            -89.9f, 89.9f);
   }
 
@@ -2128,8 +2165,8 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   float camYaw = targetYaw;
   float camPitch = targetPitch;
   if (settings.killauraAttackHumanize) {
-    camYaw = normalizeYaw(targetYaw + randomFloat(-0.6f, 0.6f));
-    camPitch = clampf(targetPitch + randomFloat(-0.4f, 0.4f),
+    camYaw = normalizeYaw(targetYaw + randomFloat(-1.0f, 1.0f));
+    camPitch = clampf(targetPitch + randomFloat(-0.7f, 0.7f),
                       -89.9f, 89.9f);
   }
   const float yawRad = camYaw * kDegToRad;
@@ -2207,9 +2244,9 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   if (settings.killauraAttackHumanize && settings.onlyCrit) {
     if (!m_kaHoldScheduled) {
       m_kaHoldScheduled = true;
-      if (randomFloat(0.0f, 1.0f) < 0.35f) {
+      if (randomFloat(0.0f, 1.0f) < 0.42f) {
         m_kaAttackHoldUntil =
-            now + static_cast<int64_t>(randomFloat(15.0f, 90.0f));
+            now + static_cast<int64_t>(randomFloat(20.0f, 120.0f));
       }
     }
     if (now < m_kaAttackHoldUntil) return true;
@@ -2252,10 +2289,13 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaAttackRequest.actor = target;
     m_kaAttackRequest.player = player;
     m_kaAttackRequest.hit = m_kaPending.aimPoint;
+    m_kaAttackRequest.yaw = targetYaw;
+    m_kaAttackRequest.pitch = targetPitch;
     m_kaAttackRequest.atMs = now;
     m_kaAttackRequest.crit = settings.onlyCrit;
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
+    m_kaAimOffsetUntil = 0;
   }
   return true;
 }
@@ -2285,6 +2325,16 @@ void AimAssist::processKillauraAttack() {
 
   const Settings settings = getSettings();
   if (!settings.killaura) return;
+
+  // Sometimes let the queued hit wait one more game tick: the attack does
+  // not always happen exactly one tick after the packet.
+  if (settings.killauraAttackHumanize && request.delayTicks == 0 &&
+      randomFloat(0.0f, 1.0f) < 0.30f) {
+    request.delayTicks = 1;
+    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
+    if (!m_kaAttackRequest.actor) m_kaAttackRequest = request;
+    return;
+  }
 
   const bool isPlayer = m_bridge.isPlayer(request.actor);
   const bool live = m_bridge.isActorLive(request.actor);
@@ -2324,17 +2374,15 @@ void AimAssist::processKillauraAttack() {
   }
 
   // Re-check line of sight at execution time: the target may have stepped
-  // behind a block between packet write and the next game tick.
-  const Vec3 hitPoint = request.hit;
-  const Angles hitAngles = calculateAnglesToPoint(hitPoint);
+  // behind a block between packet write and the next game tick. Validate the
+  // exact angles that were sent, not the idealised aim point.
   const float hitExpand = settings.killauraHitExpand +
                           (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
-  if (kaRayAabb(eye, hitAngles.yaw, hitAngles.pitch, box, hitExpand) >=
-      1.0e8f) {
+  if (kaRayAabb(eye, request.yaw, request.pitch, box, hitExpand) >= 1.0e8f) {
     m_kaNextAtkAt = 0;
     return;
   }
-  if (kaWallBeforeHit(player, eye, hitAngles.yaw, hitAngles.pitch, box,
+  if (kaWallBeforeHit(player, eye, request.yaw, request.pitch, box,
                       settings.killauraHitExpand)) {
     m_kaNextAtkAt = 0;
     return;

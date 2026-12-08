@@ -552,7 +552,10 @@ private:
     void *actor = nullptr;
     void *player = nullptr;
     Vec3 hit{};
+    float yaw = 0.0f;
+    float pitch = 0.0f;
     int64_t atMs = 0;
+    int delayTicks = 0;
     bool crit = false;
   };
   KaAttackRequest m_kaAttackRequest;
@@ -569,6 +572,9 @@ private:
   bool m_kaHoldScheduled = false;
   float m_kaBiasYaw = 0.0f;
   float m_kaBiasPitch = 0.0f;
+  float m_kaAimOffsetYaw = 0.0f;
+  float m_kaAimOffsetPitch = 0.0f;
+  int64_t m_kaAimOffsetUntil = 0;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;
   bool m_kaCritDoneInAir = false;
