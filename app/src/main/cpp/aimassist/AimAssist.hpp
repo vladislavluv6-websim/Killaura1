@@ -329,6 +329,10 @@ public:
   // packet) runs on the aim angle, then the real camera angle is restored.
   void prepareKillauraTick(void *player);
   void finishKillauraTick(void *player);
+  // Restores the real camera once the auth-input packet built from the
+  // scheduled aim has been serialised. Keeping the aim rotation live until
+  // then lets the vanilla packet use it without rewriting any packet fields.
+  void restoreKillauraCamera();
   void setRotationPatternPath(const std::string &path);
   void setTouchActive(bool active);
   void notifyCameraLook();
@@ -540,11 +544,6 @@ private:
   void *m_kaLockedTarget = nullptr;
   float m_kaLastSentYaw = 0.0f;
   bool m_kaLastSentYawInit = false;
-  void *m_kaSpoofActor = nullptr;
-  int m_kaSpoofPackets = 0;
-  float m_kaNoiseYaw = 0.0f;
-  float m_kaNoisePitch = 0.0f;
-  int64_t m_kaNoiseAt = 0;
   int m_kaSprintResetTicks = 0;
   bool m_kaTickRotationSaved = false;
   ViewAngles m_kaTickSavedRotation{};
@@ -561,7 +560,6 @@ private:
   std::mutex m_kaAttackMutex;
   int64_t m_kaNextAtkAt = 0;
   int64_t m_kaLastCritAt = 0;
-  bool m_kaInputPulsePending = false;
   int m_kaHitsSincePause = 0;
   int m_kaPauseEvery = 7;
   bool m_kaArmed = false;

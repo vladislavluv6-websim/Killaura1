@@ -188,9 +188,13 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
     clearBit(25);  // START_SPRINTING
     bits[26 >> 6] |= 1ULL << (26 & 63);  // STOP_SPRINTING
   }
-  return g_playerAuthWriteOriginal
-             ? g_playerAuthWriteOriginal(packet, a1, a2, a3)
-             : nullptr;
+  void *result = g_playerAuthWriteOriginal
+                     ? g_playerAuthWriteOriginal(packet, a1, a2, a3)
+                     : nullptr;
+  // The packet has now been built from the scheduled aim angle; give the
+  // player's real camera back.
+  AimAssist::instance().restoreKillauraCamera();
+  return result;
 }
 
 bool isPlausiblePointer(uintptr_t address) {
