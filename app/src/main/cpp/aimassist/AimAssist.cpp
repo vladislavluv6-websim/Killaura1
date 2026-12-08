@@ -1498,8 +1498,9 @@ void AimAssist::kaReset() {
   m_kaTickSprintRestorePending = false;
   m_kaNextAtkAt = 0;
   m_kaLastCritAt = 0;
-  m_kaHitsSincePause = 0;
-  m_kaPauseEvery = 7;
+  m_kaJumpPulseTicks = 0;
+  m_kaJumpReleasePending = false;
+  m_kaJumpCooldownUntil = 0;
   m_kaArmed = false;
   m_kaOffLead = -1;
   m_kaCritDoneInAir = false;
@@ -1722,23 +1723,15 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
     m_kaPattern.actor = actor;
     m_kaPattern.anchorX = cx;
     m_kaPattern.anchorZ = cz;
-    const float spanX = box.max.x - box.min.x;
-    const float spanY = box.max.y - box.min.y;
-    const float spanZ = box.max.z - box.min.z;
-    // Anchor the aim anywhere inside the box, not only near the centre. A
-    // quarter of the anchors deliberately hug an edge/corner so consecutive
-    // targets do not produce the same geometric hit distribution.
-    const bool edgeAnchor = randomFloat(0.0f, 1.0f) < 0.25f;
-    const float margin = edgeAnchor ? 0.08f : 0.22f;
     m_kaPattern.x =
-        box.min.x + spanX * randomFloat(margin, 1.0f - margin);
+        cx + randomFloat(-0.5f, 0.5f) * (box.max.x - box.min.x) * 0.6f;
     m_kaPattern.y =
-        box.min.y + spanY * randomFloat(0.20f, 0.84f);
+        box.min.y + (box.max.y - box.min.y) * randomFloat(0.4f, 0.8f);
     m_kaPattern.z =
-        box.min.z + spanZ * randomFloat(margin, 1.0f - margin);
+        cz + randomFloat(-0.5f, 0.5f) * (box.max.z - box.min.z) * 0.6f;
     m_kaPattern.madeAt = now;
-    m_kaPattern.duration = static_cast<int64_t>(randomFloat(500.0f, 2200.0f));
-    m_kaPattern.slack = randomFloat(0.12f, 0.30f);
+    m_kaPattern.duration = static_cast<int64_t>(randomFloat(1200.0f, 3000.0f));
+    m_kaPattern.slack = randomFloat(0.18f, 0.30f);
   }
   const float tremor = settings.killauraAttackHumanize
                            ? settings.killauraAimTremor
@@ -1751,15 +1744,7 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
 }
 
 void AimAssist::prepareKillauraTick(void *player) {
-  // If the previous tick never reached the packet writer, undo that aim now
-  // so we do not save an already-rotated camera as the "real" view.
-  if (m_kaTickRotationSaved) {
-    if (player) {
-      m_bridge.setViewAngles(player, m_kaTickSavedRotation.pitch,
-                             m_kaTickSavedRotation.yaw);
-    }
-    m_kaTickRotationSaved = false;
-  }
+  m_kaTickRotationSaved = false;
 
   if (!player) return;
 
@@ -1802,6 +1787,17 @@ void AimAssist::prepareKillauraTick(void *player) {
     }
   }
 
+  // Script forceJump: one-tick jump pulse when a crit target is close and
+  // the player is standing on the ground.
+  if (m_kaJumpPulseTicks > 0) {
+    gameecs::setMoveJumping(player, true);
+    --m_kaJumpPulseTicks;
+    if (m_kaJumpPulseTicks == 0) m_kaJumpReleasePending = true;
+  } else if (m_kaJumpReleasePending) {
+    gameecs::setMoveJumping(player, false);
+    m_kaJumpReleasePending = false;
+  }
+
   if (!m_kaPending.valid || !m_kaPending.actor) return;
   if (!std::isfinite(m_kaPending.yaw) || !std::isfinite(m_kaPending.pitch)) {
     return;
@@ -1821,23 +1817,14 @@ void AimAssist::prepareKillauraTick(void *player) {
 }
 
 void AimAssist::finishKillauraTick(void *player) {
-  (void)player;
-  // Deliberately do not restore here: the PlayerAuthInput packet is built
-  // after normalTick, so the scheduled aim must stay live until the packet
-  // writer has serialised it (restoreKillauraCamera).
-  //
-  // Sprint restore is delayed to the next prepareTick so the current tick's
-  // auth-input packet still reports sprint off (crit).
-}
-
-void AimAssist::restoreKillauraCamera() {
-  if (!m_kaTickRotationSaved) return;
-  void *player = m_bridge.getLocalPlayer();
-  if (player) {
+  if (player && m_kaTickRotationSaved) {
     m_bridge.setViewAngles(player, m_kaTickSavedRotation.pitch,
                            m_kaTickSavedRotation.yaw);
   }
   m_kaTickRotationSaved = false;
+
+  // Sprint restore is deliberately delayed to the next prepareTick so the
+  // current tick's auth-input packet still reports sprint off (crit).
 }
 
 void AimAssist::updateKillaura(void *player, const Settings &settings,
@@ -1975,25 +1962,18 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   const Vec3 aimPoint = kaPatternPoint(best, settings, now);
   m_eye = eye;
   const Angles aim = calculateAnglesToPoint(aimPoint);
-  float targetYaw =
+  const float targetYaw =
       normalizeYaw(m_kaLastSentYaw + shortestDelta(m_kaLastSentYaw, aim.yaw));
-  float targetPitch = aim.pitch;
+  const float targetPitch = aim.pitch;
 
-  // The scheduler rotates the real server-side actor, so keep a little
-  // per-tick hand drift here instead of rewriting outgoing packets.
-  float schedNoise = settings.killauraAimNoise *
-                     (settings.killauraAttackHumanize
-                          ? randomFloat(0.35f, 1.35f)
-                          : randomFloat(0.15f, 0.70f));
-  if (randomFloat(0.0f, 1.0f) < 0.025f) {
-    schedNoise += randomFloat(0.8f, 2.4f);
+  // Killaura20 forceJump: only Smart/OnlyCrit needs it, target within 2.5b,
+  // and never while in water/ladder.
+  if (settings.onlyCrit && m_kaCritOnGround && !m_kaCritInWater &&
+      !m_kaCritOnLadder && bestDist <= 2.5f &&
+      now >= m_kaJumpCooldownUntil && m_kaJumpPulseTicks == 0) {
+    m_kaJumpPulseTicks = 1;
+    m_kaJumpCooldownUntil = now + 350;
   }
-  targetYaw = normalizeYaw(targetYaw + randomFloat(-schedNoise, schedNoise));
-  targetPitch = clampf(targetPitch + randomFloat(-schedNoise * 0.7f,
-                                                 schedNoise * 0.7f),
-                       -89.9f, 89.9f);
-  m_kaLastSentYaw = targetYaw;
-  m_kaLastSentYawInit = true;
 
   m_kaPending.actor = best;
   m_kaPending.aimPoint = aimPoint;
@@ -2026,7 +2006,8 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     return false;
   }
 
-  (void)packet; // Scheduler-only: PlayerAuthInput is never rewritten.
+  auto *rot = reinterpret_cast<float *>(
+      static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
 
   if (!m_kaPending.valid || !m_kaPending.actor) return true;
 
@@ -2052,19 +2033,71 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const int64_t now = nowMs();
   m_kaLastPacketMs = now;
 
-  // The scheduler already committed this tick's rotation through
-  // prepareKillauraTick/setViewAngles. Only keep the queued impact point
-  // inside the live hitbox; do not touch any packet rotation field.
-  Vec3 aimPoint = m_kaPending.aimPoint;
-  aimPoint.x = clampf(aimPoint.x, box.min.x, box.max.x);
-  aimPoint.y = clampf(aimPoint.y, box.min.y, box.max.y);
-  aimPoint.z = clampf(aimPoint.z, box.min.z, box.max.z);
-  m_kaPending.aimPoint = aimPoint;
+  // Killaura20: the aim point is frozen on the tick, only the angles are
+  // re-derived here. No clamping/prediction, exactly like the script.
+  const Vec3 aimPoint = m_kaPending.aimPoint;
+  const Angles aimNow = calculateAnglesToPoint(aimPoint);
+  ViewAngles current{};
+  m_bridge.getViewAngles(player, current);
+  const float baseYaw = m_kaLastSentYawInit ? m_kaLastSentYaw : current.yaw;
+  const float yawNow = normalizeYaw(baseYaw + shortestDelta(baseYaw, aimNow.yaw));
 
-  const float targetYaw = m_kaPending.yaw;
-  const float targetPitch = m_kaPending.pitch;
-  if (!std::isfinite(targetYaw) || !std::isfinite(targetPitch)) return true;
+  float noise = settings.killauraAimNoise;
+  if (settings.killauraAttackHumanize) {
+    noise *= randomFloat(0.6f, 1.5f);
+    if (randomFloat(0.0f, 1.0f) < 0.03f) noise += randomFloat(0.8f, 1.8f);
+  }
+  const float targetYaw = normalizeYaw(yawNow + randomFloat(-noise, noise));
+  const float targetPitch =
+      clampf(aimNow.pitch + randomFloat(-noise * 0.7f, noise * 0.7f),
+             -89.9f, 89.9f);
 
+  const float realYaw = rot[1];
+
+  // Exactly the script's player_auth_input rewrite: all rotation fields are
+  // replaced with the scheduled aim plus per-packet hand noise.
+  rot[0] = targetPitch;
+  rot[1] = targetYaw;
+  *reinterpret_cast<float *>(
+      static_cast<char *>(packet) + offsets::kPlayerAuthInputYHeadRot) =
+      targetYaw;
+  auto *interact = reinterpret_cast<float *>(
+      static_cast<char *>(packet) +
+      offsets::kPlayerAuthInputInteractRotation);
+  // Script writes interact_rotation.x = yaw and .z = pitch; on the raw
+  // payload that pair is (yaw, pitch) at this offset.
+  interact[0] = targetYaw;
+  interact[1] = targetPitch;
+
+  const float yawRad = targetYaw * kDegToRad;
+  const float pitchRad = targetPitch * kDegToRad;
+  const float cosPitch = std::cos(pitchRad);
+  auto *camera = reinterpret_cast<float *>(
+      static_cast<char *>(packet) +
+      offsets::kPlayerAuthInputCameraOrientation);
+  camera[0] = -std::sin(yawRad) * cosPitch;
+  camera[1] = -std::sin(pitchRad);
+  camera[2] = std::cos(yawRad) * cosPitch;
+
+  if (std::fabs(shortestDelta(targetYaw, realYaw)) > 2.0f) {
+    const float d = (realYaw - targetYaw) * kDegToRad;
+    const float c = std::cos(d);
+    const float sn = std::sin(d);
+    const uintptr_t moveOffsets[] = {
+        offsets::kPlayerAuthInputMove,
+        offsets::kPlayerAuthInputRawMoveVector,
+        offsets::kPlayerAuthInputAnalogMoveVector};
+    for (uintptr_t off : moveOffsets) {
+      auto *v = reinterpret_cast<float *>(static_cast<char *>(packet) + off);
+      const float x = v[0];
+      const float z = v[1];
+      v[0] = x * c - z * sn;
+      v[1] = x * sn + z * c;
+    }
+  }
+
+  m_kaLastSentYaw = targetYaw;
+  m_kaLastSentYawInit = true;
 
   const float distNow = kaReach(eye, box);
   if (distNow > settings.killauraDistance) return true;
@@ -2085,9 +2118,9 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     if (!kaCritReady(settings) || landed) return true;
     // No deliberate skips: one crit per damage window, as soon as the jump
     // turns into a fall. Extra random delay only made the hit land late.
-    float gap = settings.killauraCritMinGapMs * randomFloat(0.65f, 1.45f);
-    if (randomFloat(0.0f, 1.0f) < 0.08f) gap += randomFloat(90.0f, 260.0f);
-    if (now - m_kaLastCritAt < gap) return true;
+    // Killaura20 critDelayMs default: exactly 600 ms, no extra jitter.
+    constexpr float kScriptCritDelayMs = 600.0f;
+    if (now - m_kaLastCritAt < kScriptCritDelayMs) return true;
   } else {
     if (now < m_kaNextAtkAt) return true;
   }
@@ -2107,19 +2140,26 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   // Deliberate skipped swings are human: real players misclick or reset aim.
   // Combine the configured skip chance with a small baseline so the cadence
   // is never a perfect metronome.
-  const float baseSkip = settings.onlyCrit ? 4.0f : 9.0f;
-  const float skipChance =
-      clampf(settings.killauraAttackSkipChance + baseSkip, 0.0f, 45.0f);
-  if (randomFloat(0.0f, 100.0f) < skipChance) {
-    m_kaNextAtkAt = now + randomFloat(45.0f, 190.0f);
+  float skipChance = settings.killauraAttackSkipChance;
+  if (skipChance <= 0.0f) skipChance = 5.0f; // Killaura20 default
+  if (randomFloat(0.0f, 100.0f) < clampf(skipChance, 0.0f, 45.0f)) {
     return true;
   }
 
   if (randomFloat(0.0f, 100.0f) < settings.killauraMissChance) {
-    m_kaNextAtkAt = now + 1000.0f /
-                              randomFloat(settings.killauraCpsMin,
-                                          settings.killauraCpsMax) *
-                              randomFloat(0.80f, 1.65f);
+    m_kaNextAtkAt = now + 575.0f + randomFloat(-30.0f, 30.0f);
+    return true;
+  }
+
+  // Killaura20: if the crit is ready but sprint is still visible in the
+  // sampled state, do not hit yet. Ask for a sprint reset and retry on a
+  // later packet instead of silently attacking on a non-crit.
+  if (settings.onlyCrit && m_kaCritSprinting) {
+    if (m_kaSprintResetTicks == 0 && !m_kaTickSprintRestorePending) {
+      m_kaSprintResetTicks =
+          1 + (randomFloat(0.0f, 1.0f) < 0.55f ? 1 : 0) +
+          (randomFloat(0.0f, 1.0f) < 0.15f ? 1 : 0);
+    }
     return true;
   }
 
@@ -2131,6 +2171,18 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     if (m_kaAttackRequest.actor &&
         now - m_kaAttackRequest.atMs < 80) {
       return true;
+    }
+    // Script stripSprint(): the crit packet must not carry any sprint flag.
+    if (settings.onlyCrit) {
+      auto *bits = reinterpret_cast<uint64_t *>(
+          static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
+      auto clearBit = [bits](int bit) {
+        bits[bit >> 6] &= ~(1ULL << (bit & 63));
+      };
+      clearBit(4);   // SPRINT_DOWN
+      clearBit(20);  // SPRINTING
+      clearBit(25);  // START_SPRINTING
+      bits[26 >> 6] |= 1ULL << (26 & 63); // STOP_SPRINTING
     }
     m_kaAttackRequest.actor = target;
     m_kaAttackRequest.player = player;
@@ -2206,20 +2258,12 @@ void AimAssist::processKillauraAttack() {
     return;
   }
 
-  // Take the cooldown before calling the game so the packet thread cannot
-  // queue a second hit while this one is still executing. Randomise it well
-  // beyond the CPS range: humans burst and then pause, they never hit at an
-  // exact 1000/cps interval.
-  float delay = 1000.0f / randomFloat(settings.killauraCpsMin,
-                                      settings.killauraCpsMax);
-  delay *= randomFloat(0.72f, 1.42f);
-  if (randomFloat(0.0f, 1.0f) < 0.16f) delay *= randomFloat(0.58f, 0.80f);
-  if (++m_kaHitsSincePause >= m_kaPauseEvery) {
-    delay += randomFloat(220.0f, 760.0f);
-    m_kaHitsSincePause = 0;
-    m_kaPauseEvery = 4 + static_cast<int>(randomFloat(0.0f, 7.0f));
-  }
-  m_kaNextAtkAt = now + delay;
+  // Killaura20 javaAttackDelay: 575 ms with +/-30 ms. Take it before the
+  // game call so the packet thread cannot queue a second hit.
+  constexpr float kScriptAttackDelayMs = 575.0f;
+  constexpr float kScriptDelayRndMs = 30.0f;
+  m_kaNextAtkAt = now + kScriptAttackDelayMs +
+                  randomFloat(-kScriptDelayRndMs, kScriptDelayRndMs);
 
   const bool attacked = m_bridge.attackActor(request.actor, request.hit);
   if (!attacked) {
