@@ -1454,6 +1454,7 @@ void normalTickDetour(void *actor) {
   }
   // Тик локального игрока — 20 Гц. Сетевую синхронизацию делаем только здесь.
   if (actor && actor == g_localPlayer.load(std::memory_order_relaxed)) {
+    AimAssist::instance().updateKillauraMagnet(actor);
     applySwingStyle(actor);
     g_tickCount.fetch_add(1, std::memory_order_relaxed);
     if (aimbot::diagLogActive()) {

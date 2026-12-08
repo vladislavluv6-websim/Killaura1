@@ -1490,6 +1490,7 @@ void AimAssist::kaReset() {
   m_kaPending = {};
   m_kaPattern = {};
   m_kaLockedTarget = nullptr;
+  m_kaMagnetTarget = nullptr;
   m_kaLastSentYaw = 0.0f;
   m_kaLastSentYawInit = false;
   m_kaSpoofActor = nullptr;
@@ -1907,6 +1908,7 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     }
     if (best) m_kaLockedTarget = best;
   }
+  if (best) m_kaMagnetTarget = best;
 
   if (!best) {
     if (m_kaPending.valid && m_kaPending.actor) {
@@ -1962,10 +1964,15 @@ void AimAssist::updateKillauraMagnet(void *player) {
   gameecs::MoveInputState input{};
   if (gameecs::readMoveInput(player, input) && input.sneaking) return;
 
-  void *target = m_kaPending.valid ? m_kaPending.actor : m_kaLockedTarget;
-  if (!target || target == player || !m_bridge.isActorLive(target)) return;
+  void *target = m_kaMagnetTarget;
+  if (!target) target = m_kaPending.valid ? m_kaPending.actor : m_kaLockedTarget;
+  if (!target || target == player || !m_bridge.isActorLive(target)) {
+    if (target == m_kaMagnetTarget) m_kaMagnetTarget = nullptr;
+    return;
+  }
   if (Esp::instance().isFriend(target) ||
       gameecs::readHealth(target) <= 0.05f) {
+    if (target == m_kaMagnetTarget) m_kaMagnetTarget = nullptr;
     return;
   }
 
@@ -1983,10 +1990,11 @@ void AimAssist::updateKillauraMagnet(void *player) {
   const float dist = std::sqrt(dx * dx + dz * dz);
   if (!std::isfinite(dist) || dist <= 0.0f ||
       dist > settings.killauraLockBreakDistance) {
+    if (target == m_kaMagnetTarget) m_kaMagnetTarget = nullptr;
     return;
   }
 
-  constexpr float kStopDistance = 0.65f;
+  constexpr float kStopDistance = 0.45f;
   if (dist <= kStopDistance) {
     const float horizontal2 = velocity.x * velocity.x + velocity.z * velocity.z;
     if (horizontal2 > 0.0004f) {
@@ -1999,7 +2007,7 @@ void AimAssist::updateKillauraMagnet(void *player) {
 
   const float currentSpeed =
       std::sqrt(velocity.x * velocity.x + velocity.z * velocity.z);
-  float speed = std::max(currentSpeed, 0.20f);
+  float speed = std::max(currentSpeed, 0.28f);
   speed = std::min(speed, dist - kStopDistance);
   speed = std::max(speed, 0.06f);
 
@@ -2011,8 +2019,10 @@ void AimAssist::updateKillauraMagnet(void *player) {
   m_kaMagnetDirZ.store(dz / dist, std::memory_order_relaxed);
   m_kaMagnetApplied.store(true, std::memory_order_relaxed);
 
-  gameecs::setMoveSprinting(player, true);
-  gameecs::setSprintingFlag(player, true);
+  if (speed >= 0.15f) {
+    gameecs::setMoveSprinting(player, true);
+    gameecs::setSprintingFlag(player, true);
+  }
 }
 
 bool AimAssist::handleKillauraPacket(void *packet) {
@@ -2033,6 +2043,31 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   m_kaUserMoving.store(std::isfinite(bestLen2) && bestLen2 > 0.0025f,
                        std::memory_order_relaxed);
   m_kaUserMoveMs.store(nowMs(), std::memory_order_relaxed);
+
+  auto applyMagnetMove = [this, packet](float yawDeg) {
+    const float dirX = m_kaMagnetDirX.load(std::memory_order_relaxed);
+    const float dirZ = m_kaMagnetDirZ.load(std::memory_order_relaxed);
+    const float dirLen2 = dirX * dirX + dirZ * dirZ;
+    if (!std::isfinite(dirLen2) || dirLen2 <= 0.25f) return;
+    const float rad = yawDeg * kDegToRad;
+    const float c = std::cos(rad);
+    const float sn = std::sin(rad);
+    const uintptr_t moveOffsets[] = {
+        offsets::kPlayerAuthInputMove,
+        offsets::kPlayerAuthInputRawMoveVector,
+        offsets::kPlayerAuthInputAnalogMoveVector};
+    for (uintptr_t off : moveOffsets) {
+      auto *v = reinterpret_cast<float *>(static_cast<char *>(packet) + off);
+      v[0] = dirX * c + dirZ * sn;
+      v[1] = -dirX * sn + dirZ * c;
+    }
+  };
+
+  auto *rot = reinterpret_cast<float *>(
+      static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
+  if (m_kaMagnetApplied.load(std::memory_order_relaxed)) {
+    applyMagnetMove(rot[1]);
+  }
 
   if (!m_kaPending.valid || !m_kaPending.actor) return true;
 
@@ -2084,8 +2119,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   m_kaPending.yaw = targetYaw;
   m_kaPending.pitch = targetPitch;
 
-  auto *rot = reinterpret_cast<float *>(
-      static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
   const float realYaw = rot[1];
 
   const bool stripSprint =
@@ -2143,22 +2176,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
 
   if (m_kaMagnetApplied.load(std::memory_order_relaxed) &&
       m_kaMagnetActor.load(std::memory_order_relaxed) == target) {
-    const float dirX = m_kaMagnetDirX.load(std::memory_order_relaxed);
-    const float dirZ = m_kaMagnetDirZ.load(std::memory_order_relaxed);
-    const float dirLen2 = dirX * dirX + dirZ * dirZ;
-    if (std::isfinite(dirLen2) && dirLen2 > 0.25f) {
-      const float c = std::cos(yawRad);
-      const float sn = std::sin(yawRad);
-      const uintptr_t magnetMoveOffsets[] = {
-          offsets::kPlayerAuthInputMove,
-          offsets::kPlayerAuthInputRawMoveVector,
-          offsets::kPlayerAuthInputAnalogMoveVector};
-      for (uintptr_t off : magnetMoveOffsets) {
-        auto *v = reinterpret_cast<float *>(static_cast<char *>(packet) + off);
-        v[0] = dirX * c + dirZ * sn;
-        v[1] = -dirX * sn + dirZ * c;
-      }
-    }
+    applyMagnetMove(targetYaw);
   }
 
   m_kaLastSentYaw = targetYaw;
@@ -2296,8 +2314,12 @@ void AimAssist::processKillauraAttack() {
     m_kaCritDoneInAir = true;
   }
 
-  // Re-acquire from the fresh actor list on the next update. This guarantees
-  // we never keep a pointer to an actor that died/was removed by this hit.
+  // Re-acquire the attack target from the fresh actor list on the next update.
+  // The magnet keeps a separate reference so it does not release the player
+  // between hits; it is validated again before every movement write.
+  if (gameecs::readHealth(request.actor) <= 0.05f) {
+    m_kaMagnetTarget = nullptr;
+  }
   m_kaPending = {};
   m_kaLockedTarget = nullptr;
 }

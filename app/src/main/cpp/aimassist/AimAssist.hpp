@@ -538,6 +538,7 @@ private:
   KaPending m_kaPending;
   KaPattern m_kaPattern;
   void *m_kaLockedTarget = nullptr;
+  void *m_kaMagnetTarget = nullptr;
   float m_kaLastSentYaw = 0.0f;
   bool m_kaLastSentYawInit = false;
   void *m_kaSpoofActor = nullptr;
