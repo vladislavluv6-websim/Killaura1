@@ -2179,12 +2179,10 @@ void AimAssist::processKillauraAttack() {
     m_kaCritDoneInAir = true;
   }
 
-  // If the hit killed the target, drop it now instead of attacking the
-  // already-dead/removed actor again.
-  if (gameecs::readHealth(request.actor) <= 0.05f) {
-    if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
-    if (m_kaLockedTarget == request.actor) m_kaLockedTarget = nullptr;
-  }
+  // Re-acquire from the fresh actor list on the next update. This guarantees
+  // we never keep a pointer to an actor that died/was removed by this hit.
+  m_kaPending = {};
+  m_kaLockedTarget = nullptr;
 }
 
 void AimAssist::updateTrigger(void *player, const Settings &settings,
