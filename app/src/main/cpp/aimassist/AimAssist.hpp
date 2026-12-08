@@ -540,6 +540,7 @@ private:
   KaPattern m_kaPattern;
   void *m_kaLockedTarget = nullptr;
   float m_kaLastSentYaw = 0.0f;
+  float m_kaLastSentPitch = 0.0f;
   bool m_kaLastSentYawInit = false;
   int m_kaSprintResetTicks = 0;
   bool m_kaTickRotationSaved = false;

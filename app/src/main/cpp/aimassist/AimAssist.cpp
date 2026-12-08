@@ -1489,6 +1489,7 @@ void AimAssist::kaReset() {
   m_kaPattern = {};
   m_kaLockedTarget = nullptr;
   m_kaLastSentYaw = 0.0f;
+  m_kaLastSentPitch = 0.0f;
   m_kaLastSentYawInit = false;
   m_kaSprintResetTicks = 0;
   m_kaTickRotationSaved = false;
@@ -1809,10 +1810,6 @@ void AimAssist::prepareKillauraTick(void *player) {
     m_kaJumpReleasePending = false;
   }
 
-  // Do not hijack the camera during a human pause; the auth-input packet must
-  // carry the player's real rotation then, not the scheduler aim.
-  if (settings.killauraAttackHumanize && nowMs() < m_kaIdleUntil) return;
-
   if (!m_kaPending.valid || !m_kaPending.actor) return;
   if (!std::isfinite(m_kaPending.yaw) || !std::isfinite(m_kaPending.pitch)) {
     return;
@@ -1893,7 +1890,7 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     const bool haveBox =
         m_bridge.getActorBounds(m_kaPending.actor, box);
     const bool near = haveEye && haveBox &&
-                      kaReach(eye, box) <= settings.killauraDistance + 0.75f;
+                      kaReach(eye, box) <= settings.killauraDistance;
     const int lead = near ? kaCritLead(settings) : -1;
     const float room = near ? kaFallRoom(player) : 0.0f;
     if (near && lead >= 0 && lead <= 3) {
@@ -2003,27 +2000,9 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   if (settings.killauraAutoJump && settings.onlyCrit && m_kaCritOnGround &&
       !m_kaCritInWater && !m_kaCritOnLadder && bestDist <= 2.5f &&
       now >= m_kaJumpCooldownUntil && m_kaJumpPulseTicks == 0) {
-    // Sometimes skip the jump on purpose and take a normal ground hit;
-    // sometimes just stand still for a moment. Always jumping and always
-    // critting is the pattern that gets behavioural bans.
-    const float roll = randomFloat(0.0f, 1.0f);
-    const bool pauseJump = settings.killauraAttackHumanize && roll < 0.10f;
-    const bool groundMix =
-        settings.killauraAttackHumanize && !pauseJump &&
-        now + 200 >= m_kaNextAtkAt && now - m_kaLastCritAt >= 320 &&
-        roll < 0.10f + randomFloat(0.18f, 0.40f);
-    if (pauseJump) {
-      m_kaJumpCooldownUntil =
-          now + 250 + static_cast<int64_t>(randomFloat(0.0f, 450.0f));
-    } else if (groundMix) {
-      m_kaGroundHitAt = now + 100;
-      m_kaJumpCooldownUntil =
-          now + 450 + static_cast<int64_t>(randomFloat(0.0f, 100.0f));
-    } else {
-      m_kaJumpPulseTicks = 1;
-      m_kaJumpCooldownUntil =
-          now + 350 + static_cast<int64_t>(randomFloat(0.0f, 220.0f));
-    }
+    m_kaJumpPulseTicks = 1;
+    m_kaJumpCooldownUntil =
+        now + 350 + static_cast<int64_t>(randomFloat(0.0f, 160.0f));
   }
 
   m_kaPending.actor = best;
@@ -2083,10 +2062,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const int64_t now = nowMs();
   m_kaLastPacketMs = now;
 
-  // During a human pause let the real camera rotation go out untouched, so
-  // the server does not see non-stop target tracking for the whole fight.
-  if (settings.killauraAttackHumanize && now < m_kaIdleUntil) return true;
-
   // Killaura20: the aim point is frozen on the tick, only the angles are
   // re-derived here. No clamping/prediction, exactly like the script.
   const Vec3 aimPoint = m_kaPending.aimPoint;
@@ -2104,12 +2079,20 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const float biasYaw = settings.killauraAttackHumanize ? m_kaBiasYaw : 0.0f;
   const float biasPitch =
       settings.killauraAttackHumanize ? m_kaBiasPitch : 0.0f;
-  const float targetYaw =
+  float targetYaw =
       normalizeYaw(yawNow + biasYaw + randomFloat(-noise, noise));
-  const float targetPitch =
+  float targetPitch =
       clampf(aimNow.pitch + biasPitch +
                  randomFloat(-noise * 0.7f, noise * 0.7f),
              -89.9f, 89.9f);
+
+  // Occasionally keep last packet's angle for one tick: a human reaction
+  // lag / hand not moving at a perfectly constant rate.
+  if (settings.killauraAttackHumanize && m_kaLastSentYawInit &&
+      randomFloat(0.0f, 1.0f) < 0.06f) {
+    targetYaw = m_kaLastSentYaw;
+    targetPitch = m_kaLastSentPitch;
+  }
 
   const float realYaw = rot[1];
 
@@ -2177,6 +2160,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   }
 
   m_kaLastSentYaw = targetYaw;
+  m_kaLastSentPitch = targetPitch;
   m_kaLastSentYawInit = true;
 
   const float distNow = kaReach(eye, box);
@@ -2196,31 +2180,18 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   // The rotation was committed before the movement tick (server-side), so
   // the attack can ride this tick exactly as in ProtoHax Killaura20. Do not
   // add a fixed rotation->hit settle: it is a recognizable artificial pattern.
-  bool mixedNormalHit = false;
   if (settings.onlyCrit) {
-    // Humans do not land a crit on every single jump forever. With
-    // humanize enabled, occasionally take a normal ground hit to break a
-    // suspicious 100%-crit pattern that gets behavioural bans after ~30-40
-    // hits. The hit still goes through the same aim/packet path.
-    if (landed && settings.killauraAttackHumanize && now <= m_kaGroundHitAt &&
-        now + 200 >= m_kaNextAtkAt && now - m_kaLastCritAt >= 320) {
-      mixedNormalHit = true;
-      m_kaGroundHitAt = 0;
-      m_kaJumpPulseTicks = 0;
-      m_kaJumpReleasePending = false;
-      m_kaJumpCooldownUntil = now + 450;
-    } else {
-      if (!kaCritReady(settings) || landed) return true;
-      // Randomised 480-620 ms crit window: still ~2 hits/s but not one
-      // exact millisecond value repeated for dozens of hits.
-      if (now < m_kaNextCritAt) return true;
-    }
+    // Every jump must crit: no ground hits and no deliberate missed jumps.
+    if (!kaCritReady(settings) || landed) return true;
+    // Randomised 480-620 ms crit window: still ~2 hits/s but not one exact
+    // millisecond value repeated for dozens of hits.
+    if (now < m_kaNextCritAt) return true;
   } else {
     if (now < m_kaNextAtkAt) return true;
   }
 
-  if (settings.killauraWallCheck &&
-      kaWallBeforeHit(player, eye, targetYaw, targetPitch, box,
+  // Never hit through blocks, regardless of the UI toggle.
+  if (kaWallBeforeHit(player, eye, targetYaw, targetPitch, box,
                       settings.killauraHitExpand)) {
     return true;
   }
@@ -2231,39 +2202,30 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     return true;
   }
 
-  // Human reaction: sometimes hold the already-valid crit for 1-3 extra
-  // packets instead of attacking on the first possible tick.
-  if (settings.killauraAttackHumanize && settings.onlyCrit &&
-      !mixedNormalHit) {
+  // Small random reaction jitter (max ~2 ticks) so the hit is not always
+  // queued on the exact first falling packet, while still landing every jump.
+  if (settings.killauraAttackHumanize && settings.onlyCrit) {
     if (!m_kaHoldScheduled) {
       m_kaHoldScheduled = true;
-      if (randomFloat(0.0f, 1.0f) < 0.55f) {
+      if (randomFloat(0.0f, 1.0f) < 0.35f) {
         m_kaAttackHoldUntil =
-            now + static_cast<int64_t>(randomFloat(25.0f, 160.0f));
+            now + static_cast<int64_t>(randomFloat(15.0f, 90.0f));
       }
     }
     if (now < m_kaAttackHoldUntil) return true;
   }
 
-  // Deliberate skipped swings are human: real players misclick or reset aim.
-  // Randomize the effective skip rate per attempt; a fixed 5% is itself a
-  // detectable signature over dozens of hits.
-  float skipChance = settings.killauraAttackSkipChance;
-  if (skipChance <= 0.0f) skipChance = 5.0f; // Killaura20 default
-  if (settings.killauraAttackHumanize) {
-    skipChance += randomFloat(-2.5f, 5.5f);
-  }
-  if (randomFloat(0.0f, 100.0f) < clampf(skipChance, 0.0f, 45.0f)) {
-    return true;
-  }
-
-  float missChance = settings.killauraMissChance;
-  if (settings.killauraAttackHumanize) {
-    missChance += randomFloat(1.5f, 7.0f);
-  }
-  if (randomFloat(0.0f, 100.0f) < clampf(missChance, 0.0f, 30.0f)) {
-    m_kaNextAtkAt = now + 575.0f + randomFloat(-30.0f, 30.0f);
-    return true;
+  // OnlyCrit guarantees one hit per jump. Randomisation stays in timing,
+  // rotation and aim jitter, not in deliberately dropping the hit.
+  if (!settings.onlyCrit) {
+    float missChance = settings.killauraMissChance;
+    if (settings.killauraAttackHumanize) {
+      missChance += randomFloat(1.5f, 7.0f);
+    }
+    if (randomFloat(0.0f, 100.0f) < clampf(missChance, 0.0f, 30.0f)) {
+      m_kaNextAtkAt = now + 575.0f + randomFloat(-30.0f, 30.0f);
+      return true;
+    }
   }
 
   // Never call GameMode::attack from the packet/network thread: the target
@@ -2276,7 +2238,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       return true;
     }
     // Script stripSprint(): the crit packet must not carry any sprint flag.
-    if (settings.onlyCrit && !mixedNormalHit) {
+    if (settings.onlyCrit) {
       auto *bits = reinterpret_cast<uint64_t *>(
           static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
       auto clearBit = [bits](int bit) {
@@ -2291,7 +2253,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaAttackRequest.player = player;
     m_kaAttackRequest.hit = m_kaPending.aimPoint;
     m_kaAttackRequest.atMs = now;
-    m_kaAttackRequest.crit = settings.onlyCrit && !mixedNormalHit;
+    m_kaAttackRequest.crit = settings.onlyCrit;
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
   }
@@ -2355,7 +2317,25 @@ void AimAssist::processKillauraAttack() {
     if (!m_bridge.getPosition(player, pos)) return;
     eye = {pos.x, pos.y + 1.62f, pos.z};
   }
-  if (kaReach(eye, box) > settings.killauraDistance + 0.35f) {
+  const float hitDistance = kaReach(eye, box);
+  if (hitDistance > settings.killauraDistance + 0.01f) {
+    m_kaNextAtkAt = 0;
+    return;
+  }
+
+  // Re-check line of sight at execution time: the target may have stepped
+  // behind a block between packet write and the next game tick.
+  const Vec3 hitPoint = request.hit;
+  const Angles hitAngles = calculateAnglesToPoint(hitPoint);
+  const float hitExpand = settings.killauraHitExpand +
+                          (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
+  if (kaRayAabb(eye, hitAngles.yaw, hitAngles.pitch, box, hitExpand) >=
+      1.0e8f) {
+    m_kaNextAtkAt = 0;
+    return;
+  }
+  if (kaWallBeforeHit(player, eye, hitAngles.yaw, hitAngles.pitch, box,
+                      settings.killauraHitExpand)) {
     m_kaNextAtkAt = 0;
     return;
   }
@@ -2373,15 +2353,12 @@ void AimAssist::processKillauraAttack() {
     return;
   }
 
-  if (settings.killauraAttackHumanize && randomFloat(0.0f, 1.0f) < 0.07f) {
-    m_kaIdleUntil = now + static_cast<int64_t>(randomFloat(140.0f, 420.0f));
-  }
-
   aimbot::diagLog(kTag,
-                  "ka hit vy=%.3f fall=%.3f room=%.2f crit=%d",
+                  "ka hit vy=%.3f fall=%.3f room=%.2f dist=%.2f crit=%d",
                   static_cast<double>(m_kaCritMotionY),
                   static_cast<double>(m_kaCritFallDistance),
-                  static_cast<double>(kaFallRoom(player)), request.crit ? 1 : 0);
+                  static_cast<double>(kaFallRoom(player)),
+                  static_cast<double>(hitDistance), request.crit ? 1 : 0);
 
   if (request.crit) {
     m_kaLastCritAt = now;
