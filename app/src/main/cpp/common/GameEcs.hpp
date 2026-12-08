@@ -17,6 +17,11 @@ constexpr uintptr_t kEntityContextEntity = 0x10;
 bool registryForActor(void *actor, void **registry, uint32_t *entity);
 
 bool hasOnGround(void *actor);
+// Metadata presence: real players always carry movement, attributes and
+// equipment components; server-side NPC/bot placeholders often do not.
+bool hasMoveInputComponent(void *actor);
+bool hasAttributesComponent(void *actor);
+bool hasEquipmentComponent(void *actor);
 
 struct MoveInputState {
   bool sneaking = false;

@@ -1492,6 +1492,11 @@ void AimAssist::kaReset() {
   m_kaLastSentYawInit = false;
   m_kaSpoofActor = nullptr;
   m_kaSpoofPackets = 0;
+  m_kaSettlePackets = 2;
+  m_kaNoiseYaw = 0.0f;
+  m_kaNoisePitch = 0.0f;
+  m_kaNoiseAt = 0;
+  m_kaResumeSprint.store(false, std::memory_order_release);
   m_kaNextAtkAt = 0;
   m_kaLastCritAt = 0;
   m_kaArmed = false;
@@ -1633,13 +1638,16 @@ void AimAssist::kaUpdateCritState(void *player, const Settings &settings,
 }
 
 bool AimAssist::kaCritReady(const Settings &settings) const {
-  const float vyLimit = settings.killauraCritPrecise
-                            ? m_kaCritFallGate
-                            : 0.01f;
+  // The old precise gate waited ~3 ticks after the apex. On a normal jump
+  // that moved the hit onto the landing edge and was the main source of
+  // "sometimes it does not hit". One negative tick is enough for Bedrock.
+  const float vyLimit =
+      settings.killauraCritPrecise ? std::max(m_kaCritFallGate, -0.03f)
+                                   : 0.01f;
   const float fall = (m_kaCritHasFallDistance ? m_kaCritFallDistance : 0.0f) +
                      (m_kaCritMotionY < 0.0f ? -m_kaCritMotionY : 0.0f);
   const bool fellEnough = !m_kaCritHasFallDistance ||
-                          fall >= m_kaCritMinFall;
+                          fall >= std::min(m_kaCritMinFall, 0.02f);
   // Local sprint state can lag or be re-applied by the game between ticks.
   // The outgoing packet clears every sprint bit right before the attack, so
   // don't let a stale local flag swallow the crit.
@@ -1653,9 +1661,9 @@ int AimAssist::kaCritLead(const Settings &settings) const {
       m_kaCritOnLadder) {
     return 1000000;
   }
-  const float vyLimit = settings.killauraCritPrecise
-                            ? m_kaCritFallGate
-                            : 0.01f;
+  const float vyLimit =
+      settings.killauraCritPrecise ? std::max(m_kaCritFallGate, -0.03f)
+                                   : 0.01f;
   float vy = m_kaCritMotionY;
   float fall = m_kaCritHasFallDistance ? m_kaCritFallDistance : 0.0f;
   for (int k = 0; k <= 9; ++k) {
@@ -1803,9 +1811,7 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
                       kaReach(eye, box) <= settings.killauraDistance + 0.75f;
     const int lead = near ? kaCritLead(settings) : -1;
     const float room = near ? kaFallRoom(player) : 0.0f;
-    if (near && lead >= 0 && lead <= 3 &&
-        (!m_kaCritDoneInAir || room >= 1.6f) &&
-        !kaCritWillLand(room)) {
+    if (near && lead >= 0 && lead <= 3) {
       m_kaArmed = true;
       m_kaOffLead = -1;
       aimbot::diagLog(kTag,
@@ -1926,6 +1932,18 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     return false;
   }
 
+  // The hit packet clears sprint to force a critical. The next packet must
+  // explicitly start sprinting again, otherwise the server sees a permanent
+  // sprint stop while the local player keeps moving at sprint speed.
+  if (m_kaResumeSprint.exchange(false, std::memory_order_acq_rel)) {
+    auto *resume = reinterpret_cast<uint64_t *>(
+        static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
+    resume[4 >> 6] |= 1ULL << (4 & 63);   // SPRINT_DOWN
+    resume[20 >> 6] |= 1ULL << (20 & 63); // SPRINTING
+    resume[25 >> 6] |= 1ULL << (25 & 63); // START_SPRINTING
+    resume[26 >> 6] &= ~(1ULL << (26 & 63));
+  }
+
   auto *rot = reinterpret_cast<float *>(
       static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
 
@@ -1937,6 +1955,10 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   if (m_kaSpoofActor != target) {
     m_kaSpoofActor = target;
     m_kaSpoofPackets = 0;
+    m_kaSettlePackets = randomInt(2, 3);
+    m_kaNoiseYaw = 0.0f;
+    m_kaNoisePitch = 0.0f;
+    m_kaNoiseAt = 0;
   }
   Aabb box{};
   if (!m_bridge.getActorBounds(target, box) ||
@@ -1964,6 +1986,23 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   aimPoint.x = clampf(aimPoint.x, box.min.x, box.max.x);
   aimPoint.y = clampf(aimPoint.y, box.min.y, box.max.y);
   aimPoint.z = clampf(aimPoint.z, box.min.z, box.max.z);
+
+  // Re-roll the exact impact point every packet, inside the current hitbox.
+  // The slow 1.2-3 s pattern point is only the anchor: each hit gets a fresh
+  // offset so placement is not a periodic function of the target position.
+  const float spanX = box.max.x - box.min.x;
+  const float spanY = box.max.y - box.min.y;
+  const float spanZ = box.max.z - box.min.z;
+  const float jitterScale = settings.killauraAttackHumanize ? 1.0f : 0.55f;
+  const float jx = spanX * randomFloat(0.06f, 0.20f) * jitterScale;
+  const float jy = spanY * randomFloat(0.04f, 0.14f) * jitterScale;
+  const float jz = spanZ * randomFloat(0.06f, 0.20f) * jitterScale;
+  aimPoint.x = clampf(aimPoint.x + randomFloat(-jx, jx),
+                      box.min.x + 0.01f, box.max.x - 0.01f);
+  aimPoint.y = clampf(aimPoint.y + randomFloat(-jy, jy),
+                      box.min.y + 0.01f, box.max.y - 0.01f);
+  aimPoint.z = clampf(aimPoint.z + randomFloat(-jz, jz),
+                      box.min.z + 0.01f, box.max.z - 0.01f);
   m_kaPending.aimPoint = aimPoint;
   const Angles aimNow = calculateAnglesToPoint(aimPoint);
   ViewAngles current{};
@@ -1974,15 +2013,26 @@ bool AimAssist::handleKillauraPacket(void *packet) {
 
   float noise = settings.killauraAimNoise;
   if (settings.killauraAttackHumanize) {
-    noise *= randomFloat(0.6f, 1.5f);
-    if (randomFloat(0.0f, 1.0f) < 0.03f) {
-      noise += randomFloat(0.8f, 1.8f);
-    }
+    noise *= randomFloat(0.55f, 1.65f);
   }
+
+  // Smooth Ornstein-Uhlenbeck aim noise: continuous hand drift instead of
+  // independent per-packet jitter, which is trivial for a server to model.
+  const float noiseDt = clampf(
+      m_kaNoiseAt == 0
+          ? 0.05f
+          : static_cast<float>(now - m_kaNoiseAt) / 1000.0f,
+      0.001f, 0.10f);
+  m_kaNoiseAt = now;
+  const float noiseK = 1.0f - std::exp(-noiseDt / 0.16f);
+  m_kaNoiseYaw += (randomFloat(-noise, noise) - m_kaNoiseYaw) * noiseK;
+  m_kaNoisePitch += (randomFloat(-noise, noise) - m_kaNoisePitch) * noiseK;
   const float targetYaw =
-      normalizeYaw(yawNow + randomFloat(-noise, noise));
+      normalizeYaw(yawNow + m_kaNoiseYaw +
+                   randomFloat(-noise * 0.22f, noise * 0.22f));
   const float targetPitch =
-      clampf(aimNow.pitch + randomFloat(-noise * 0.7f, noise * 0.7f),
+      clampf(aimNow.pitch + m_kaNoisePitch +
+                 randomFloat(-noise * 0.18f, noise * 0.18f),
              -89.9f, 89.9f);
   m_kaPending.yaw = targetYaw;
   m_kaPending.pitch = targetPitch;
@@ -2043,22 +2093,18 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     }
   }
 
+  // Let the spoofed rotation reach the server in at least one earlier auth
+  // packet before the attack transaction. Attacking in the same packet that
+  // first turns the view is the classic "rotation + hit" anti-cheat flag.
+  if (m_kaSpoofPackets < m_kaSettlePackets) return true;
+
   if (settings.onlyCrit) {
     if (!kaCritReady(settings) || landed) return true;
-    // Let the spoofed rotation reach the server in at least one earlier auth
-    // packet before the attack action. This is the script's offLead idea but
-    // measured in real packets instead of 20 Hz movement ticks.
-    if (m_kaSpoofPackets < 2) return true;
-    const float room = kaFallRoom(player);
-    if (m_kaCritDoneInAir && room < 1.6f) return true;
+    // No deliberate skips: one crit per damage window, as soon as the jump
+    // turns into a fall. Extra random delay only made the hit land late.
     const float gap =
-        settings.killauraCritMinGapMs * randomFloat(0.85f, 1.15f);
+        settings.killauraCritMinGapMs * randomFloat(0.80f, 1.20f);
     if (now - m_kaLastCritAt < gap) return true;
-    if (settings.killauraAttackHumanize &&
-        randomFloat(0.0f, 100.0f) < settings.killauraAttackSkipChance) {
-      m_kaLastCritAt = now;
-      return true;
-    }
   } else {
     if (now < m_kaNextAtkAt) return true;
   }
@@ -2091,19 +2137,24 @@ bool AimAssist::handleKillauraPacket(void *packet) {
         now - m_kaAttackRequest.atMs < 80) {
       return true;
     }
-    // Clear sprint bits only in the auth packet that carries this hit, so the
-    // server sees a sprint-stop at impact. Local sprint is restored
-    // immediately after the attack call instead of being held off across
-    // ticks.
     auto *bits = reinterpret_cast<uint64_t *>(
         static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
     auto clearBit = [bits](int bit) {
       bits[bit >> 6] &= ~(1ULL << (bit & 63));
     };
-    bits[26 >> 6] |= 1ULL << (26 & 63); // STOP_SPRINTING
-    clearBit(4);                        // SPRINT_DOWN
-    clearBit(20);                       // SPRINTING
-    clearBit(25);                       // START_SPRINTING
+    // Critical hits require the server-visible sprint state to be off at
+    // impact. Do this only for the crit path; touching sprint on normal hits
+    // desynchronises movement from the real input and is an easy AC flag.
+    if (settings.onlyCrit) {
+      bits[26 >> 6] |= 1ULL << (26 & 63); // STOP_SPRINTING
+      clearBit(4);                        // SPRINT_DOWN
+      clearBit(20);                       // SPRINTING
+      clearBit(25);                       // START_SPRINTING
+    }
+    // Left-click input for this tick. The transaction carries the damage;
+    // this flag makes the server see a real swing input instead of an
+    // attack that appeared from nowhere.
+    bits[39 >> 6] |= 1ULL << (39 & 63); // MISSED_SWING
     m_kaAttackRequest.actor = target;
     m_kaAttackRequest.player = player;
     m_kaAttackRequest.hit = m_kaPending.aimPoint;
@@ -2184,19 +2235,25 @@ void AimAssist::processKillauraAttack() {
       now + 1000.0f / randomFloat(settings.killauraCpsMin,
                                   settings.killauraCpsMax);
 
-  // Bedrock only awards a crit when the hit lands with sprint off. Keep the
-  // off-window to this single attack call, then restore the exact previous
-  // sprint state immediately so movement is never stuck in walk mode.
+  // Bedrock only awards a crit when the hit lands with sprint off. Pulse the
+  // local sprint state for this single attack call only. Normal hits never
+  // touch sprint: changing it on every hit desynchronised movement input.
+  const bool critHit = settings.onlyCrit;
   gameecs::MoveInputState beforeAttack{};
   bool sprintBefore = m_kaCritSprinting;
   if (gameecs::readMoveInput(player, beforeAttack)) {
     sprintBefore = beforeAttack.sprinting;
   }
-  gameecs::setMoveSprinting(player, false);
-  gameecs::setSprintingFlag(player, false);
+  if (critHit && sprintBefore) {
+    gameecs::setMoveSprinting(player, false);
+    gameecs::setSprintingFlag(player, false);
+  }
   const bool attacked = m_bridge.attackActor(request.actor, request.hit);
-  gameecs::setMoveSprinting(player, sprintBefore);
-  gameecs::setSprintingFlag(player, sprintBefore);
+  if (critHit && sprintBefore) {
+    gameecs::setMoveSprinting(player, true);
+    gameecs::setSprintingFlag(player, true);
+    m_kaResumeSprint.store(true, std::memory_order_release);
+  }
   if (!attacked) {
     m_kaNextAtkAt = 0;
     return;

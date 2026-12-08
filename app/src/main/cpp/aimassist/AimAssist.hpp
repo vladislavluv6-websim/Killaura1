@@ -187,7 +187,7 @@ struct Settings {
   float killauraCritMinFall = 0.08f;
   float killauraCritGateJitter = 0.02f;
   bool killauraAttackHumanize = true;
-  float killauraAttackSkipChance = 5.0f;
+  float killauraAttackSkipChance = 0.0f;
   float killauraAimTremor = 0.02f;
   bool killauraWallCheck = true;
   bool killauraPauseInGui = true;
@@ -540,6 +540,11 @@ private:
   bool m_kaLastSentYawInit = false;
   void *m_kaSpoofActor = nullptr;
   int m_kaSpoofPackets = 0;
+  int m_kaSettlePackets = 2;
+  float m_kaNoiseYaw = 0.0f;
+  float m_kaNoisePitch = 0.0f;
+  int64_t m_kaNoiseAt = 0;
+  std::atomic<bool> m_kaResumeSprint{false};
   struct KaAttackRequest {
     void *actor = nullptr;
     void *player = nullptr;

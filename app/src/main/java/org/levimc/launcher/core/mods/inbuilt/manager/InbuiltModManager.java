@@ -828,7 +828,7 @@ public class InbuiltModManager {
     }
 
     public float getKillauraAttackSkipChance() {
-        return clampF(prefs.getFloat(KEY_KILLAURA_SKIP, 5.0f), 0.0f, 40.0f);
+        return clampF(prefs.getFloat(KEY_KILLAURA_SKIP, 0.0f), 0.0f, 40.0f);
     }
 
     public void setKillauraAttackSkipChance(float value) {

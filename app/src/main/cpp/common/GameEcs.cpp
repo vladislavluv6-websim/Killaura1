@@ -202,6 +202,18 @@ bool hasOnGround(void *actor) {
   return componentPresent(actor, kHashOnGround);
 }
 
+bool hasMoveInputComponent(void *actor) {
+  return componentPresent(actor, kHashMoveInput);
+}
+
+bool hasAttributesComponent(void *actor) {
+  return componentPresent(actor, kHashAttributes);
+}
+
+bool hasEquipmentComponent(void *actor) {
+  return componentPresent(actor, kHashEquipment);
+}
+
 bool readMoveInput(void *actor, MoveInputState &out) {
   void *component = componentFor(actor, kHashMoveInput);
   if (!component) return false;

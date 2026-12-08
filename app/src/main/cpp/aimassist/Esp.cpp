@@ -751,6 +751,16 @@ std::string Esp::getActorName(void *actor) {
   return actorName(actor, std::chrono::steady_clock::now());
 }
 
+std::string Esp::getPlayerProfileName(void *actor) {
+  if (!actor) return {};
+  std::string name;
+  if (!readGameString(reinterpret_cast<uintptr_t>(actor) + offsets::kPlayerName,
+                      name)) {
+    return {};
+  }
+  return cleanPlayerName(std::move(name));
+}
+
 std::string Esp::actorName(void *actor,
                            std::chrono::steady_clock::time_point now) {
   {

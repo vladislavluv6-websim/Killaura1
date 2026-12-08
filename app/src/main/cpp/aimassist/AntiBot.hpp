@@ -25,12 +25,7 @@ private:
   AntiBot() = default;
 
   struct Record {
-    int64_t firstSeenMs = 0;
     int64_t lastSeenMs = 0;
-    int64_t lastSampleMs = 0;
-    Vec3 lastPos{};
-    float moved = 0.0f;
-    int samples = 0;
     bool bot = false;
   };
 

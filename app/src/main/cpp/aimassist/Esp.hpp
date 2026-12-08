@@ -107,6 +107,9 @@ public:
   void setFriendNames(const std::string &names);
   bool isFriend(void *actor);
   std::string getActorName(void *actor);
+  // Only Player::mName, without the nametag fallback. Server bots often have
+  // a display nametag but no real player profile name.
+  std::string getPlayerProfileName(void *actor);
 
   // Called from the LevelRenderer::renderLevel detour.
   void render(void *levelRenderer, void *screenContext);

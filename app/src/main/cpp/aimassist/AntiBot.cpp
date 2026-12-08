@@ -88,13 +88,6 @@ bool suspiciousName(const std::string &name) {
   return false;
 }
 
-float distanceSq(const Vec3 &a, const Vec3 &b) {
-  const float dx = a.x - b.x;
-  const float dy = a.y - b.y;
-  const float dz = a.z - b.z;
-  return dx * dx + dy * dy + dz * dz;
-}
-
 } // namespace
 
 AntiBot &AntiBot::instance() {
@@ -124,35 +117,37 @@ void AntiBot::update(const std::vector<void *> &actors, void *localPlayer) {
 
   struct Observation {
     void *actor = nullptr;
-    Vec3 pos{};
     std::string name;
-    bool hasPos = false;
-    bool noArmor = false;
+    std::string profileName;
+    bool hasGear = false;
+    bool hasMoveInput = false;
+    bool hasAttributes = false;
+    bool hasEquipment = false;
   };
   std::vector<Observation> observations;
   observations.reserve(actors.size());
 
   std::unordered_map<std::string, int> nameCounts;
-  int emptyNames = 0;
   for (void *actor : actors) {
     if (!actor || actor == localPlayer) continue;
     if (!bridge.isPlayer(actor)) continue;
 
     Observation observation;
     observation.actor = actor;
-    observation.hasPos = bridge.getPosition(actor, observation.pos);
     observation.name = normalizedName(Esp::instance().getActorName(actor));
-    observation.noArmor = gameecs::armorPieceCount(actor) <= 0;
-    if (observation.name.empty()) {
-      ++emptyNames;
-    } else {
+    observation.profileName =
+        normalizedName(Esp::instance().getPlayerProfileName(actor));
+    observation.hasMoveInput = gameecs::hasMoveInputComponent(actor);
+    observation.hasAttributes = gameecs::hasAttributesComponent(actor);
+    observation.hasEquipment = gameecs::hasEquipmentComponent(actor);
+    const std::string held = gameecs::stackItemName(
+        reinterpret_cast<uintptr_t>(gameecs::handItemStack(actor, 0)));
+    observation.hasGear = gameecs::armorPieceCount(actor) > 0 || !held.empty();
+    if (!observation.name.empty()) {
       ++nameCounts[observation.name];
     }
     observations.push_back(std::move(observation));
   }
-  const bool emptyNamesReliable =
-      observations.size() < 2 ||
-      emptyNames * 2 <= static_cast<int>(observations.size());
 
   std::lock_guard<std::mutex> lock(mMutex);
   for (auto it = mRecords.begin(); it != mRecords.end();) {
@@ -166,33 +161,29 @@ void AntiBot::update(const std::vector<void *> &actors, void *localPlayer) {
 
   for (const Observation &observation : observations) {
     Record &record = mRecords[observation.actor];
-    if (record.firstSeenMs == 0) {
-      record.firstSeenMs = now;
-      record.lastSampleMs = now;
-      if (observation.hasPos) record.lastPos = observation.pos;
-    }
     record.lastSeenMs = now;
 
-    if (observation.hasPos && now - record.lastSampleMs >= 180) {
-      if (record.samples > 0) record.moved += std::sqrt(
-          distanceSq(record.lastPos, observation.pos));
-      record.lastPos = observation.pos;
-      record.lastSampleMs = now;
-      ++record.samples;
+    int score = 0;
+    if (!observation.hasMoveInput) score += 3;
+    if (!observation.hasAttributes) score += 2;
+    if (!observation.hasEquipment) score += 1;
+    if (observation.profileName.empty()) score += 2;
+
+    const bool duplicate =
+        !observation.name.empty() && nameCounts[observation.name] > 1;
+    if (observation.name.empty() && !observation.hasGear) score += 2;
+    if (duplicate && !observation.hasGear) score += 2;
+    if (observation.name.empty() && !observation.hasGear &&
+        !observation.hasMoveInput) {
+      score += 2;
     }
 
-    const bool emptyName = observation.name.empty();
-    const bool duplicate =
-        !emptyName && nameCounts[observation.name] > 1;
-    const bool still = record.samples >= 5 && record.moved < 0.08f;
-    const int64_t aliveFor = now - record.firstSeenMs;
-
-    record.bot = suspiciousName(observation.name) ||
-                 (emptyNamesReliable && emptyName && observation.noArmor &&
-                  aliveFor >= 1000) ||
-                 (emptyNamesReliable && emptyName && still &&
-                  aliveFor >= 2000) ||
-                 (duplicate && observation.noArmor);
+    // Strong structural evidence only. Movement, idle time and player-list
+    // membership are deliberately not used: NPCs can mimic them and real
+    // players can stand still. A single missing component is common during
+    // chunk transitions, so the structural threshold stays conservative.
+    const bool explicitBot = suspiciousName(observation.name);
+    record.bot = explicitBot || score >= 7;
   }
 }
 
