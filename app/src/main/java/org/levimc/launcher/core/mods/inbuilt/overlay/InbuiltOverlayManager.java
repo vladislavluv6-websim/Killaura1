@@ -357,7 +357,8 @@ public class InbuiltOverlayManager {
                 manager.getKillauraAttackSkipChance(),
                 manager.getKillauraCritGateJitter(),
                 manager.getKillauraAimTremor(),
-                manager.isKillauraPauseInGui() ? 1.0f : 0.0f
+                manager.isKillauraPauseInGui() ? 1.0f : 0.0f,
+                manager.isKillauraAutoJump() ? 1.0f : 0.0f
         };
         AimAssistMod.setKillauraProfile(v);
     }

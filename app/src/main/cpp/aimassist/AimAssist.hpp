@@ -187,6 +187,7 @@ struct Settings {
   float killauraCritMinFall = 0.08f;
   float killauraCritGateJitter = 0.02f;
   bool killauraAttackHumanize = true;
+  bool killauraAutoJump = true;
   float killauraAttackSkipChance = 0.0f;
   float killauraAimTremor = 0.02f;
   bool killauraWallCheck = true;

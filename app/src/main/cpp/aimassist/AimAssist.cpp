@@ -544,6 +544,7 @@ void AimAssist::setKillauraProfile(const float *v, int count) {
   m_settings.killauraCritGateJitter = clampf(v[20], 0.0f, 0.1f);
   m_settings.killauraAimTremor = clampf(v[21], 0.0f, 0.1f);
   m_settings.killauraPauseInGui = v[22] >= 0.5f;
+  if (count > 23) m_settings.killauraAutoJump = v[23] >= 0.5f;
 }
 
 void AimAssist::setKillauraReactionMs(float ms) {
@@ -1967,8 +1968,8 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
 
   // Killaura20 forceJump: only Smart/OnlyCrit needs it, target within 2.5b,
   // and never while in water/ladder.
-  if (settings.onlyCrit && m_kaCritOnGround && !m_kaCritInWater &&
-      !m_kaCritOnLadder && bestDist <= 2.5f &&
+  if (settings.killauraAutoJump && settings.onlyCrit && m_kaCritOnGround &&
+      !m_kaCritInWater && !m_kaCritOnLadder && bestDist <= 2.5f &&
       now >= m_kaJumpCooldownUntil && m_kaJumpPulseTicks == 0) {
     m_kaJumpPulseTicks = 1;
     m_kaJumpCooldownUntil = now + 350;
@@ -2117,9 +2118,10 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     if (!kaCritReady(settings) || landed) return true;
     // No deliberate skips: one crit per damage window, as soon as the jump
     // turns into a fall. Extra random delay only made the hit land late.
-    // Killaura20 critDelayMs default: exactly 600 ms, no extra jitter.
-    constexpr float kScriptCritDelayMs = 600.0f;
-    if (now - m_kaLastCritAt < kScriptCritDelayMs) return true;
+    // 450 ms keeps the cadence near 2 hits/s while avoiding skipped jumps:
+    // a 600 ms gap sometimes expired after the next falling window opened.
+    constexpr float kCritDelayMs = 450.0f;
+    if (now - m_kaLastCritAt < kCritDelayMs) return true;
   } else {
     if (now < m_kaNextAtkAt) return true;
   }
@@ -2147,18 +2149,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
 
   if (randomFloat(0.0f, 100.0f) < settings.killauraMissChance) {
     m_kaNextAtkAt = now + 575.0f + randomFloat(-30.0f, 30.0f);
-    return true;
-  }
-
-  // Killaura20: if the crit is ready but sprint is still visible in the
-  // sampled state, do not hit yet. Ask for a sprint reset and retry on a
-  // later packet instead of silently attacking on a non-crit.
-  if (settings.onlyCrit && m_kaCritSprinting) {
-    if (m_kaSprintResetTicks == 0 && !m_kaTickSprintRestorePending) {
-      m_kaSprintResetTicks =
-          1 + (randomFloat(0.0f, 1.0f) < 0.55f ? 1 : 0) +
-          (randomFloat(0.0f, 1.0f) < 0.15f ? 1 : 0);
-    }
     return true;
   }
 
@@ -2217,21 +2207,17 @@ void AimAssist::processKillauraAttack() {
   const Settings settings = getSettings();
   if (!settings.killaura) return;
 
-  const bool stillPresent =
-      std::find(m_actors.begin(), m_actors.end(), request.actor) !=
-      m_actors.end();
   const bool isPlayer = m_bridge.isPlayer(request.actor);
   const bool live = m_bridge.isActorLive(request.actor);
   const float health = gameecs::readHealth(request.actor);
-  if (!stillPresent || !isPlayer || !live || health <= 0.05f ||
+  if (!isPlayer || !live || health <= 0.05f ||
       Esp::instance().isFriend(request.actor)) {
     static std::atomic<int> s_rejectLog{0};
     if (s_rejectLog.fetch_add(1, std::memory_order_relaxed) < 8) {
       aimbot::diagLog(kTag,
-                      "ka reject actor=%p present=%d player=%d live=%d "
-                      "hp=%.2f",
-                      request.actor, stillPresent ? 1 : 0, isPlayer ? 1 : 0,
-                      live ? 1 : 0, static_cast<double>(health));
+                      "ka reject actor=%p player=%d live=%d hp=%.2f",
+                      request.actor, isPlayer ? 1 : 0, live ? 1 : 0,
+                      static_cast<double>(health));
     }
     if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
     if (m_kaLockedTarget == request.actor) m_kaLockedTarget = nullptr;
