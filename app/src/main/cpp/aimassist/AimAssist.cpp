@@ -1483,6 +1483,8 @@ void AimAssist::kaReset() {
   m_kaLockedTarget = nullptr;
   m_kaLastSentYaw = 0.0f;
   m_kaLastSentYawInit = false;
+  m_kaSpoofActor = nullptr;
+  m_kaSpoofPackets = 0;
   m_kaNextAtkAt = 0;
   m_kaLastCritAt = 0;
   m_kaArmed = false;
@@ -1501,6 +1503,8 @@ void AimAssist::kaReset() {
   m_kaCritMinFall = 0.08f;
   m_kaGroundValid = false;
   m_kaGroundY = 0.0f;
+  m_kaLastFeetY = 0.0f;
+  m_kaLastFeetValid = false;
   m_kaLastCritSampleMs = 0;
   m_kaLastTickMs = 0;
   m_kaLastPacketMs = 0;
@@ -1573,8 +1577,23 @@ void AimAssist::kaUpdateCritState(void *player, const Settings &settings,
 
   const bool onGround = gameecs::hasOnGround(player);
   m_kaCritOnGround = onGround;
-  m_kaCritMotionY =
-      std::isfinite(m_vertVelRaw) ? m_vertVelRaw / 20.0f : 0.0f;
+
+  // Use position delta between 20 Hz crit samples instead of per-frame raw
+  // velocity: feet position only changes on game ticks, so the raw value is
+  // zero on most render frames and makes the crit gate fire only by accident.
+  float motionY = std::isfinite(m_vertVelRaw) ? m_vertVelRaw / 20.0f : 0.0f;
+  if (m_kaLastFeetValid && m_kaLastCritSampleMs != 0) {
+    const float elapsed = clampf(
+        static_cast<float>(now - m_kaLastCritSampleMs) / 1000.0f,
+        0.001f, 0.2f);
+    const float sampled = (feetY - m_kaLastFeetY) / elapsed / 20.0f;
+    if (std::isfinite(sampled) && std::fabs(sampled) <= 2.0f) {
+      motionY = sampled;
+    }
+  }
+  m_kaCritMotionY = motionY;
+  m_kaLastFeetY = feetY;
+  m_kaLastFeetValid = true;
 
   gameecs::MoveInputState input{};
   m_kaCritSprinting =
@@ -1615,9 +1634,12 @@ bool AimAssist::kaCritReady(const Settings &settings) const {
                      (m_kaCritMotionY < 0.0f ? -m_kaCritMotionY : 0.0f);
   const bool fellEnough = !m_kaCritHasFallDistance ||
                           fall >= m_kaCritMinFall;
+  // Local sprint state can lag or be re-applied by the game between ticks.
+  // The outgoing packet clears every sprint bit right before the attack, so
+  // don't let a stale local flag swallow the crit.
   return m_kaCritUpdated && !m_kaCritOnGround &&
          m_kaCritMotionY <= vyLimit && fellEnough &&
-         !m_kaCritSprinting && !m_kaCritInWater && !m_kaCritOnLadder;
+         !m_kaCritInWater && !m_kaCritOnLadder;
 }
 
 int AimAssist::kaCritLead(const Settings &settings) const {
@@ -1780,12 +1802,20 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
         !kaCritWillLand(room)) {
       m_kaArmed = true;
       m_kaOffLead = -1;
+      aimbot::diagLog(kTag,
+                      "ka arm lead=%d vy=%.3f fall=%.3f room=%.2f "
+                      "sprint=%d", lead, static_cast<double>(m_kaCritMotionY),
+                      static_cast<double>(m_kaCritFallDistance),
+                      static_cast<double>(room), m_kaCritSprinting ? 1 : 0);
     }
   }
 
-  if (m_kaCritOnGround) {
+  // Reset the one-crit-per-airtime latch on landing, and also as soon as the
+  // player starts rising again. Some builds report OnGround a tick late; the
+  // ascent check keeps the next jump from being permanently blocked.
+  if (m_kaCritOnGround || m_kaCritMotionY >= 0.0f) {
     m_kaCritDoneInAir = false;
-    if (m_kaArmed) {
+    if (m_kaCritOnGround && m_kaArmed) {
       m_kaArmed = false;
       m_kaOffLead = -1;
     }
@@ -1904,6 +1934,10 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   void *player = m_bridge.getLocalPlayer();
   if (!player) return true;
   void *target = m_kaPending.actor;
+  if (m_kaSpoofActor != target) {
+    m_kaSpoofActor = target;
+    m_kaSpoofPackets = 0;
+  }
   Aabb box{};
   if (!m_bridge.getActorBounds(target, box) ||
       gameecs::readHealth(target) <= 0.05f ||
@@ -2004,6 +2038,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
 
   m_kaLastSentYaw = targetYaw;
   m_kaLastSentYawInit = true;
+  if (m_kaSpoofPackets < 1000000) ++m_kaSpoofPackets;
 
   const float distNow = kaReach(eye, box);
   if (distNow > settings.killauraDistance) return true;
@@ -2019,7 +2054,13 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   }
 
   if (settings.onlyCrit) {
-    if (!kaCritReady(settings) || m_kaOffLead < 2 || landed) return true;
+    if (!kaCritReady(settings) || landed) return true;
+    // Let the spoofed rotation reach the server in at least one earlier auth
+    // packet before the attack action. This is the script's offLead idea but
+    // measured in real packets instead of 20 Hz movement ticks.
+    if (m_kaSpoofPackets < 2) return true;
+    const float room = kaFallRoom(player);
+    if (m_kaCritDoneInAir && room < 1.6f) return true;
     const float gap =
         settings.killauraCritMinGapMs * randomFloat(0.85f, 1.15f);
     if (now - m_kaLastCritAt < gap) return true;
@@ -2052,6 +2093,12 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   }
 
   if (m_bridge.attackActor(target, m_kaPending.aimPoint)) {
+    aimbot::diagLog(kTag,
+                    "ka hit vy=%.3f fall=%.3f room=%.2f spoof=%d",
+                    static_cast<double>(m_kaCritMotionY),
+                    static_cast<double>(m_kaCritFallDistance),
+                    static_cast<double>(kaFallRoom(player)),
+                    m_kaSpoofPackets);
     m_kaNextAtkAt =
         now + 1000.0f / randomFloat(settings.killauraCpsMin,
                                     settings.killauraCpsMax);

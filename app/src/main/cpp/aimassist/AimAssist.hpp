@@ -537,6 +537,8 @@ private:
   void *m_kaLockedTarget = nullptr;
   float m_kaLastSentYaw = 0.0f;
   bool m_kaLastSentYawInit = false;
+  void *m_kaSpoofActor = nullptr;
+  int m_kaSpoofPackets = 0;
   int64_t m_kaNextAtkAt = 0;
   int64_t m_kaLastCritAt = 0;
   bool m_kaArmed = false;
@@ -555,6 +557,8 @@ private:
   float m_kaCritMinFall = 0.08f;
   bool m_kaGroundValid = false;
   float m_kaGroundY = 0.0f;
+  float m_kaLastFeetY = 0.0f;
+  bool m_kaLastFeetValid = false;
   int64_t m_kaLastCritSampleMs = 0;
   int64_t m_kaLastTickMs = 0;
   int64_t m_kaLastPacketMs = 0;
