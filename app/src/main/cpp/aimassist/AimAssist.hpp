@@ -552,7 +552,6 @@ private:
   int64_t m_kaLastCritAt = 0;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;
-  bool m_kaSprintForcedOff = false;
   bool m_kaCritDoneInAir = false;
   bool m_kaCritOnGround = true;
   float m_kaCritMotionY = 0.0f;

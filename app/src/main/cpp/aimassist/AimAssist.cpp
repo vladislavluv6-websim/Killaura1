@@ -1496,7 +1496,6 @@ void AimAssist::kaReset() {
   m_kaLastCritAt = 0;
   m_kaArmed = false;
   m_kaOffLead = -1;
-  m_kaSprintForcedOff = false;
   m_kaCritDoneInAir = false;
   m_kaCritOnGround = true;
   m_kaCritMotionY = 0.0f;
@@ -1828,16 +1827,6 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     }
   }
 
-  // input_tick: keep sprint off while armed, restore after the hit.
-  if (m_kaArmed) {
-    gameecs::setMoveSprinting(player, false);
-    gameecs::setSprintingFlag(player, false);
-    m_kaSprintForcedOff = true;
-  } else if (m_kaSprintForcedOff) {
-    gameecs::setMoveSprinting(player, true);
-    gameecs::setSprintingFlag(player, true);
-    m_kaSprintForcedOff = false;
-  }
 
   // tick: target selection.
   Vec3 eye{};
@@ -1968,7 +1957,15 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const int64_t now = nowMs();
   m_kaLastPacketMs = now;
 
-  const Angles aimNow = calculateAnglesToPoint(m_kaPending.aimPoint);
+  // Keep the aim point glued to the current hitbox while the target moves.
+  // The pattern point is updated on the 20 Hz killaura tick; clamping it here
+  // prevents a fast-moving player from leaving the outgoing aim behind.
+  Vec3 aimPoint = m_kaPending.aimPoint;
+  aimPoint.x = clampf(aimPoint.x, box.min.x, box.max.x);
+  aimPoint.y = clampf(aimPoint.y, box.min.y, box.max.y);
+  aimPoint.z = clampf(aimPoint.z, box.min.z, box.max.z);
+  m_kaPending.aimPoint = aimPoint;
+  const Angles aimNow = calculateAnglesToPoint(aimPoint);
   ViewAngles current{};
   m_bridge.getViewAngles(player, current);
   const float baseYaw = m_kaLastSentYawInit ? m_kaLastSentYaw : current.yaw;
@@ -1991,21 +1988,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   m_kaPending.pitch = targetPitch;
 
   const float realYaw = rot[1];
-
-  const bool stripSprint =
-      (m_kaArmed && m_kaOffLead >= 0) ||
-      (settings.onlyCrit && kaCritReady(settings));
-  if (stripSprint) {
-    auto *bits = reinterpret_cast<uint64_t *>(
-        static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
-    auto clearBit = [bits](int bit) {
-      bits[bit >> 6] &= ~(1ULL << (bit & 63));
-    };
-    bits[26 >> 6] |= 1ULL << (26 & 63); // STOP_SPRINTING
-    clearBit(4);                        // SPRINT_DOWN
-    clearBit(20);                       // SPRINTING
-    clearBit(25);                       // START_SPRINTING
-  }
 
   rot[0] = targetPitch;
   rot[1] = targetYaw;
@@ -2058,7 +2040,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     if (m_kaArmed) {
       m_kaArmed = false;
       m_kaOffLead = -1;
-      m_kaSprintForcedOff = true;
     }
   }
 
@@ -2107,17 +2088,27 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   {
     std::lock_guard<std::mutex> lock(m_kaAttackMutex);
     if (m_kaAttackRequest.actor &&
-        now - m_kaAttackRequest.atMs < 200) {
+        now - m_kaAttackRequest.atMs < 80) {
       return true;
     }
+    // Clear sprint bits only in the auth packet that carries this hit, so the
+    // server sees a sprint-stop at impact. Local sprint is restored
+    // immediately after the attack call instead of being held off across
+    // ticks.
+    auto *bits = reinterpret_cast<uint64_t *>(
+        static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
+    auto clearBit = [bits](int bit) {
+      bits[bit >> 6] &= ~(1ULL << (bit & 63));
+    };
+    bits[26 >> 6] |= 1ULL << (26 & 63); // STOP_SPRINTING
+    clearBit(4);                        // SPRINT_DOWN
+    clearBit(20);                       // SPRINTING
+    clearBit(25);                       // START_SPRINTING
     m_kaAttackRequest.actor = target;
     m_kaAttackRequest.player = player;
     m_kaAttackRequest.hit = m_kaPending.aimPoint;
     m_kaAttackRequest.atMs = now;
   }
-  m_kaNextAtkAt =
-      now + 1000.0f / randomFloat(settings.killauraCpsMin,
-                                  settings.killauraCpsMax);
   return true;
 }
 
@@ -2131,12 +2122,18 @@ void AimAssist::processKillauraAttack() {
   if (!request.actor) return;
 
   const int64_t now = nowMs();
-  if (now - request.atMs > 150) return;
+  if (now - request.atMs > 150) {
+    m_kaNextAtkAt = 0;
+    return;
+  }
 
   void *player = m_bridge.getLocalPlayer();
   if (!player) return;
   // A hit queued before a world/player change must never reach the new session.
-  if (request.player != player || request.actor == player) return;
+  if (request.player != player || request.actor == player) {
+    m_kaNextAtkAt = 0;
+    return;
+  }
 
   const Settings settings = getSettings();
   if (!settings.killaura) return;
@@ -2159,12 +2156,14 @@ void AimAssist::processKillauraAttack() {
     }
     if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
     if (m_kaLockedTarget == request.actor) m_kaLockedTarget = nullptr;
+    m_kaNextAtkAt = 0;
     return;
   }
 
   Aabb box{};
   if (!m_bridge.getActorBounds(request.actor, box)) {
     if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
+    m_kaNextAtkAt = 0;
     return;
   }
 
@@ -2174,9 +2173,34 @@ void AimAssist::processKillauraAttack() {
     if (!m_bridge.getPosition(player, pos)) return;
     eye = {pos.x, pos.y + 1.62f, pos.z};
   }
-  if (kaReach(eye, box) > settings.killauraDistance + 0.35f) return;
+  if (kaReach(eye, box) > settings.killauraDistance + 0.35f) {
+    m_kaNextAtkAt = 0;
+    return;
+  }
 
-  if (!m_bridge.attackActor(request.actor, request.hit)) return;
+  // Take the cooldown before calling the game so the packet thread cannot
+  // queue a second hit while this one is still executing.
+  m_kaNextAtkAt =
+      now + 1000.0f / randomFloat(settings.killauraCpsMin,
+                                  settings.killauraCpsMax);
+
+  // Bedrock only awards a crit when the hit lands with sprint off. Keep the
+  // off-window to this single attack call, then restore the exact previous
+  // sprint state immediately so movement is never stuck in walk mode.
+  gameecs::MoveInputState beforeAttack{};
+  bool sprintBefore = m_kaCritSprinting;
+  if (gameecs::readMoveInput(player, beforeAttack)) {
+    sprintBefore = beforeAttack.sprinting;
+  }
+  gameecs::setMoveSprinting(player, false);
+  gameecs::setSprintingFlag(player, false);
+  const bool attacked = m_bridge.attackActor(request.actor, request.hit);
+  gameecs::setMoveSprinting(player, sprintBefore);
+  gameecs::setSprintingFlag(player, sprintBefore);
+  if (!attacked) {
+    m_kaNextAtkAt = 0;
+    return;
+  }
 
   aimbot::diagLog(kTag,
                   "ka hit vy=%.3f fall=%.3f room=%.2f spoof=%d",
@@ -2185,20 +2209,16 @@ void AimAssist::processKillauraAttack() {
                   static_cast<double>(kaFallRoom(player)),
                   m_kaSpoofPackets);
 
-  m_kaNextAtkAt =
-      now + 1000.0f / randomFloat(settings.killauraCpsMin,
-                                  settings.killauraCpsMax);
   if (settings.onlyCrit) {
     m_kaLastCritAt = now;
     m_kaArmed = false;
     m_kaOffLead = -1;
-    m_kaSprintForcedOff = true;
     m_kaCritDoneInAir = true;
   }
 
-  // Re-acquire the attack target from the fresh actor list on the next update.
-  m_kaPending = {};
-  m_kaLockedTarget = nullptr;
+  // Keep the current target locked between hits. Dropping it here forced a
+  // fresh FOV-based acquisition after every attack, which made targets walk
+  // out of the cone and turned fast combos into one hit per reacquire.
 }
 
 void AimAssist::updateTrigger(void *player, const Settings &settings,
