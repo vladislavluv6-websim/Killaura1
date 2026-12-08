@@ -1455,6 +1455,11 @@ void normalTickDetour(void *actor) {
     g_normalTickOriginal(actor);
   }
   if (isLocal) {
+    // Killaura20 calls interactEntity from the player_auth_input handler,
+    // while the scheduler rotation is still committed. Our queued hit must
+    // therefore run before finishKillauraTick restores the camera, otherwise
+    // GameMode::attack serialises the real (looking-away) rotation.
+    AimAssist::instance().processKillauraAttack();
     AimAssist::instance().finishKillauraTick(actor);
   }
   static uint64_t s_tickCalls = 0;

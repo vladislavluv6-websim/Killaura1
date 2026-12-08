@@ -765,9 +765,8 @@ void AimAssist::updateVisual(float dt) {
   // модуле Killaura) silent-aura продолжала разворачивать исходящие
   // пакеты — со стороны это выглядело как «аим ассист всё ещё наводится».
   if (settings.killaura && m_enabled.load(std::memory_order_acquire)) {
-    // Execute queued hit only after m_actors was refreshed in this frame, so a
-    // target that died or unloaded since the packet cannot be attacked.
-    processKillauraAttack();
+    // The queued hit is executed from normalTickDetour while the scheduler
+    // aim is still active; here we only refresh actors/target state.
     updateKillaura(player, settings, dt);
     return;
   }

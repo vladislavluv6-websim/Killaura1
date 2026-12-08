@@ -328,6 +328,7 @@ public:
   // native equivalent of ProtoHax rotationScheduler: the tick (travel, sprint,
   // packet) runs on the aim angle, then the real camera angle is restored.
   void prepareKillauraTick(void *player);
+  void processKillauraAttack();
   void finishKillauraTick(void *player);
   void setRotationPatternPath(const std::string &path);
   void setTouchActive(bool active);
@@ -394,7 +395,6 @@ private:
   void updateTrigger(void *player, const Settings &settings,
                      const ViewAngles &view, const Vec3 &eye, float dt);
   void updateKillaura(void *player, const Settings &settings, float dt);
-  void processKillauraAttack();
   void kaUpdateCritState(void *player, const Settings &settings, int64_t now);
   bool kaCritReady(const Settings &settings) const;
   int kaCritLead(const Settings &settings) const;
