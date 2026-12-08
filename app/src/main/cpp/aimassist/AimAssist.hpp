@@ -563,6 +563,11 @@ private:
   bool m_kaJumpReleasePending = false;
   int64_t m_kaJumpCooldownUntil = 0;
   int64_t m_kaGroundHitAt = 0;
+  int64_t m_kaIdleUntil = 0;
+  int64_t m_kaAttackHoldUntil = 0;
+  bool m_kaHoldScheduled = false;
+  float m_kaBiasYaw = 0.0f;
+  float m_kaBiasPitch = 0.0f;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;
   bool m_kaCritDoneInAir = false;
