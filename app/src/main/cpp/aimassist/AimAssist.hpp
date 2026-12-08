@@ -389,6 +389,7 @@ private:
   void updateTrigger(void *player, const Settings &settings,
                      const ViewAngles &view, const Vec3 &eye, float dt);
   void updateKillaura(void *player, const Settings &settings, float dt);
+  void processKillauraAttack();
   void kaUpdateCritState(void *player, const Settings &settings, int64_t now);
   bool kaCritReady(const Settings &settings) const;
   int kaCritLead(const Settings &settings) const;
@@ -539,6 +540,13 @@ private:
   bool m_kaLastSentYawInit = false;
   void *m_kaSpoofActor = nullptr;
   int m_kaSpoofPackets = 0;
+  struct KaAttackRequest {
+    void *actor = nullptr;
+    Vec3 hit{};
+    int64_t atMs = 0;
+  };
+  KaAttackRequest m_kaAttackRequest;
+  std::mutex m_kaAttackMutex;
   int64_t m_kaNextAtkAt = 0;
   int64_t m_kaLastCritAt = 0;
   bool m_kaArmed = false;

@@ -735,6 +735,10 @@ void AimAssist::updateVisual(float dt) {
 
   const Settings settings = getSettings();
 
+  if (settings.killaura && m_enabled.load(std::memory_order_acquire)) {
+    processKillauraAttack();
+  }
+
   // ActorRotationComponent — фактический view камеры. Синхронизируем local
   // каждый кадр, чтобы ручное движение и ходьба не оставляли устаревший угол.
   m_localPitch.store(current.pitch, std::memory_order_relaxed);
@@ -1478,6 +1482,10 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
 // Триггер: луч прицела против хитбоксов
 // ============================================================
 void AimAssist::kaReset() {
+  {
+    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
+    m_kaAttackRequest = {};
+  }
   m_kaPending = {};
   m_kaPattern = {};
   m_kaLockedTarget = nullptr;
@@ -2092,25 +2100,91 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     return true;
   }
 
-  if (m_bridge.attackActor(target, m_kaPending.aimPoint)) {
-    aimbot::diagLog(kTag,
-                    "ka hit vy=%.3f fall=%.3f room=%.2f spoof=%d",
-                    static_cast<double>(m_kaCritMotionY),
-                    static_cast<double>(m_kaCritFallDistance),
-                    static_cast<double>(kaFallRoom(player)),
-                    m_kaSpoofPackets);
-    m_kaNextAtkAt =
-        now + 1000.0f / randomFloat(settings.killauraCpsMin,
-                                    settings.killauraCpsMax);
-    if (settings.onlyCrit) {
-      m_kaLastCritAt = now;
-      m_kaArmed = false;
-      m_kaOffLead = -1;
-      m_kaSprintForcedOff = true;
-      m_kaCritDoneInAir = true;
+  // Never call GameMode::attack from the packet/network thread: the target
+  // can die and be freed while that thread is still using it. Queue the hit
+  // and execute it from the game thread in processKillauraAttack().
+  {
+    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
+    if (m_kaAttackRequest.actor &&
+        now - m_kaAttackRequest.atMs < 200) {
+      return true;
     }
+    m_kaAttackRequest.actor = target;
+    m_kaAttackRequest.hit = m_kaPending.aimPoint;
+    m_kaAttackRequest.atMs = now;
   }
+  m_kaNextAtkAt =
+      now + 1000.0f / randomFloat(settings.killauraCpsMin,
+                                  settings.killauraCpsMax);
   return true;
+}
+
+void AimAssist::processKillauraAttack() {
+  KaAttackRequest request;
+  {
+    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
+    request = m_kaAttackRequest;
+    m_kaAttackRequest = {};
+  }
+  if (!request.actor) return;
+
+  const int64_t now = nowMs();
+  if (now - request.atMs > 150) return;
+
+  void *player = m_bridge.getLocalPlayer();
+  if (!player) return;
+
+  const Settings settings = getSettings();
+  if (!settings.killaura) return;
+
+  if (!m_bridge.isActorLive(request.actor) ||
+      gameecs::readHealth(request.actor) <= 0.05f ||
+      Esp::instance().isFriend(request.actor)) {
+    if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
+    if (m_kaLockedTarget == request.actor) m_kaLockedTarget = nullptr;
+    return;
+  }
+
+  Aabb box{};
+  if (!m_bridge.getActorBounds(request.actor, box)) {
+    if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
+    return;
+  }
+
+  Vec3 eye{};
+  if (!m_bridge.getEyePosition(player, eye)) {
+    Vec3 pos{};
+    if (!m_bridge.getPosition(player, pos)) return;
+    eye = {pos.x, pos.y + 1.62f, pos.z};
+  }
+  if (kaReach(eye, box) > settings.killauraDistance + 0.35f) return;
+
+  if (!m_bridge.attackActor(request.actor, request.hit)) return;
+
+  aimbot::diagLog(kTag,
+                  "ka hit vy=%.3f fall=%.3f room=%.2f spoof=%d",
+                  static_cast<double>(m_kaCritMotionY),
+                  static_cast<double>(m_kaCritFallDistance),
+                  static_cast<double>(kaFallRoom(player)),
+                  m_kaSpoofPackets);
+
+  m_kaNextAtkAt =
+      now + 1000.0f / randomFloat(settings.killauraCpsMin,
+                                  settings.killauraCpsMax);
+  if (settings.onlyCrit) {
+    m_kaLastCritAt = now;
+    m_kaArmed = false;
+    m_kaOffLead = -1;
+    m_kaSprintForcedOff = true;
+    m_kaCritDoneInAir = true;
+  }
+
+  // If the hit killed the target, drop it now instead of attacking the
+  // already-dead/removed actor again.
+  if (gameecs::readHealth(request.actor) <= 0.05f) {
+    if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
+    if (m_kaLockedTarget == request.actor) m_kaLockedTarget = nullptr;
+  }
 }
 
 void AimAssist::updateTrigger(void *player, const Settings &settings,

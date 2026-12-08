@@ -1826,6 +1826,10 @@ void ClientBridge::fillNearbyActors(void *player, float range,
   }
 }
 
+bool ClientBridge::isActorLive(void *actor) const {
+  return isLiveActor(actor);
+}
+
 bool ClientBridge::getActorAabb(void *actor, Aabb &out) const {
   if (!actor) return false;
   const auto base = reinterpret_cast<uintptr_t>(actor);

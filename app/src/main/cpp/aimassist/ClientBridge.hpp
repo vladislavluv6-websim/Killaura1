@@ -74,6 +74,10 @@ public:
   bool getEyePosition(void *player, Vec3 &out) const;
   uint32_t getActorCategories(void *actor) const;
   bool isPlayer(void *actor) const;
+  // Safe-ish liveness check: vtable still in libminecraftpe and the state
+  // vector still contains a plausible position. Used before attacking a
+  // target that may have died between the packet and the game tick.
+  bool isActorLive(void *actor) const;
   int getActorType(void *actor) const;
   uint64_t getActorFlags(void *actor) const;
 
