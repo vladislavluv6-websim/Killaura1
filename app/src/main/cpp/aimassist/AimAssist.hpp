@@ -191,7 +191,6 @@ struct Settings {
   float killauraAimTremor = 0.02f;
   bool killauraWallCheck = true;
   bool killauraPauseInGui = true;
-  bool killauraMagnet = false;
   int killauraRotationMode = 2; // 0 None, 1 Normal, 2 Flick, 3 Legit
   float killauraRotationSpeed = 720.0f;
   bool killauraAttackTargetPurpose = false;
@@ -258,7 +257,6 @@ public:
   void onDisable() override;
   void onTick() override;
   void onRender(float dt) override;
-  void updateKillauraMagnet(void *player);
   void onConfigLoad() override;
 
   // Публичный API из ТЗ.
@@ -538,25 +536,19 @@ private:
   KaPending m_kaPending;
   KaPattern m_kaPattern;
   void *m_kaLockedTarget = nullptr;
-  void *m_kaMagnetTarget = nullptr;
   float m_kaLastSentYaw = 0.0f;
   bool m_kaLastSentYawInit = false;
   void *m_kaSpoofActor = nullptr;
   int m_kaSpoofPackets = 0;
   struct KaAttackRequest {
     void *actor = nullptr;
+    void *player = nullptr;
     Vec3 hit{};
     int64_t atMs = 0;
   };
   KaAttackRequest m_kaAttackRequest;
   std::mutex m_kaAttackMutex;
   int64_t m_kaNextAtkAt = 0;
-  std::atomic<bool> m_kaUserMoving{false};
-  std::atomic<int64_t> m_kaUserMoveMs{0};
-  std::atomic<bool> m_kaMagnetApplied{false};
-  std::atomic<void *> m_kaMagnetActor{nullptr};
-  std::atomic<float> m_kaMagnetDirX{0.0f};
-  std::atomic<float> m_kaMagnetDirZ{0.0f};
   int64_t m_kaLastCritAt = 0;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;

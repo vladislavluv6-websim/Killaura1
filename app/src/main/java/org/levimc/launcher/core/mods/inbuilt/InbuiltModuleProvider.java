@@ -83,7 +83,6 @@ public final class InbuiltModuleProvider {
     private static final String CFG_KILLAURA_GATE_JITTER = "killaura_crit_gate_jitter";
     private static final String CFG_KILLAURA_AIM_TREMOR = "killaura_aim_tremor";
     private static final String CFG_KILLAURA_PAUSE_GUI = "killaura_pause_gui";
-    private static final String CFG_KILLAURA_MAGNET = "killaura_magnet";
     private static final String CFG_AIM_ASSIST_ROT_RECORDING = "aim_assist_rot_recording";
     private static final String CFG_AIM_ASSIST_TARGET_PLAYERS = "aim_assist_target_players";
     private static final String CFG_AIM_ASSIST_TARGET_MOBS = "aim_assist_target_mobs";
@@ -519,10 +518,6 @@ public final class InbuiltModuleProvider {
                     context.getString(R.string.mod_config_killaura_pause_gui),
                     UnifiedMod.ConfigType.TOGGLE, "true", "", "",
                     String.valueOf(manager.isKillauraPauseInGui())));
-            configs.add(config(CFG_KILLAURA_MAGNET,
-                    context.getString(R.string.mod_config_killaura_magnet),
-                    UnifiedMod.ConfigType.TOGGLE, "false", "", "",
-                    String.valueOf(manager.isKillauraMagnet())));
             configs.add(config(CFG_AIM_ASSIST_TARGET_PLAYERS,
                     context.getString(R.string.mod_config_aim_assist_target_players),
                     UnifiedMod.ConfigType.TOGGLE, "true", "", "",
@@ -1354,10 +1349,6 @@ public final class InbuiltModuleProvider {
                 break;
             case CFG_KILLAURA_PAUSE_GUI:
                 manager.setKillauraPauseInGui(parseBoolean(value));
-                InbuiltOverlayManager.applyKillauraProfile(manager);
-                break;
-            case CFG_KILLAURA_MAGNET:
-                manager.setKillauraMagnet(parseBoolean(value));
                 InbuiltOverlayManager.applyKillauraProfile(manager);
                 break;
             case CFG_AIM_ASSIST_TARGET_PLAYERS:

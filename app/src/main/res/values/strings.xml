@@ -703,7 +703,6 @@
     <string name="mod_config_killaura_gate_jitter">Crit gate jitter</string>
     <string name="mod_config_killaura_aim_tremor">Aim tremor (blocks)</string>
     <string name="mod_config_killaura_pause_gui">Pause in GUI</string>
-    <string name="mod_config_killaura_magnet">Magnet to target</string>
     <string name="inbuilt_mod_aim_assist">Aim Assist</string>
     <string name="inbuilt_mod_aim_assist_desc">Humanized camera aim assist</string>
     <string name="inbuilt_mod_esp">ESP (Hitboxes)</string>
