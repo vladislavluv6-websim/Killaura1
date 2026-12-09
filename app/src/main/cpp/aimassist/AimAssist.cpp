@@ -1493,6 +1493,7 @@ void AimAssist::kaReset() {
   m_kaLastSentYawInit = false;
   m_kaSprintResetTicks = 0;
   m_kaSprintPacketSuppressUntil = 0;
+  m_kaSprintRestoreUntil = 0;
   m_kaTickRotationSaved = false;
   m_kaTickSavedRotation = {};
   m_kaTickSprintCaptured = false;
@@ -1873,6 +1874,14 @@ void AimAssist::prepareKillauraTick(void *player) {
     }
   }
 
+  // Re-assert sprint for a short window after a crit. Setting it once in the
+  // attack tick is not always enough: the movement system can clear it on the
+  // next tick, which looked like "sprint never comes back".
+  if (m_kaSprintRestoreUntil != 0 && nowMs() < m_kaSprintRestoreUntil) {
+    gameecs::setMoveSprinting(player, true);
+    gameecs::setSprintingFlag(player, true);
+  }
+
   // Script forceJump: one-tick jump pulse when a crit target is close and
   // the player is standing on the ground.
   if (m_kaJumpPulseTicks > 0) {
@@ -2072,10 +2081,11 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
       normalizeYaw(m_kaLastSentYaw + shortestDelta(m_kaLastSentYaw, aim.yaw));
   const float targetPitch = aim.pitch;
 
-  // Killaura20 forceJump: only Smart/OnlyCrit needs it, target within 2.5b,
+  // Killaura20 forceJump: only Smart/OnlyCrit needs it, full killaura reach,
   // and never while in water/ladder.
   if (settings.killauraAutoJump && settings.onlyCrit && m_kaCritOnGround &&
-      !m_kaCritInWater && !m_kaCritOnLadder && bestDist <= 2.5f &&
+      !m_kaCritInWater && !m_kaCritOnLadder &&
+      bestDist <= settings.killauraDistance &&
       now >= m_kaJumpCooldownUntil && m_kaJumpPulseTicks == 0) {
     m_kaJumpPulseTicks = 1;
     m_kaJumpCooldownUntil =
@@ -2187,9 +2197,9 @@ bool AimAssist::handleKillauraPacket(void *packet) {
                                  (settings.killauraAttackTargetPurpose ? 0.2f
                                                                        : 0.0f);
   const float attackTestExpand =
-      settings.onlyCrit ? 0.0f : validationExpand;
+      settings.onlyCrit ? 0.02f : validationExpand;
   const float wallExpand =
-      settings.onlyCrit ? 0.0f : settings.killauraHitExpand;
+      settings.onlyCrit ? 0.02f : settings.killauraHitExpand;
 
   // Continuous pose: instead of snapping to the target every packet, move a
   // persistent angle toward it with a randomized speed/acceleration and a
@@ -2281,7 +2291,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   // immediate server-side hit-vector mismatch.
   Vec3 attackHitPoint = m_kaPending.centerPoint;
   {
-    const float t = kaRayAabb(eye, targetYaw, targetPitch, box, 0.0f);
+    const float t = kaRayAabb(eye, targetYaw, targetPitch, box, 0.02f);
     if (t < 1.0e8f) {
       const float yr = targetYaw * kDegToRad;
       const float pr = targetPitch * kDegToRad;
@@ -2496,20 +2506,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     return true;
   }
 
-  // Reaction hold before queueing the hit (20-120 ms). Rotation keeps being
-  // rewritten every packet during this window; only the hit is scheduled
-  // slightly later, so this is not a rotation pause.
-  if (settings.killauraAttackHumanize && settings.onlyCrit) {
-    if (!m_kaHoldScheduled) {
-      m_kaHoldScheduled = true;
-      if (randomFloat(0.0f, 1.0f) < m_kaHoldChance) {
-        m_kaAttackHoldUntil =
-            now + static_cast<int64_t>(randomFloat(10.0f, 60.0f));
-      }
-    }
-    if (now < m_kaAttackHoldUntil) return true;
-  }
-
   // OnlyCrit guarantees one hit per jump. Randomisation stays in timing,
   // rotation and aim jitter, not in deliberately dropping the hit.
   if (!settings.onlyCrit) {
@@ -2557,7 +2553,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaAttackRequest.delayTicks = 0;
     if (settings.onlyCrit) {
       m_kaSprintPacketSuppressUntil =
-          now + static_cast<int64_t>(randomFloat(90.0f, 160.0f));
+          now + static_cast<int64_t>(randomFloat(65.0f, 110.0f));
     }
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
@@ -2642,11 +2638,11 @@ void AimAssist::processKillauraAttack() {
   // exact angles that were sent, not the idealised aim point.
   const float hitExpand =
       settings.onlyCrit
-          ? 0.0f
+          ? 0.02f
           : settings.killauraHitExpand +
                 (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
   const float execWallExpand =
-      settings.onlyCrit ? 0.0f : settings.killauraHitExpand;
+      settings.onlyCrit ? 0.02f : settings.killauraHitExpand;
   if (kaRayAabb(eye, request.yaw, request.pitch, box, hitExpand) >= 1.0e8f) {
     m_kaNextAtkAt = 0;
     return;
@@ -2664,13 +2660,24 @@ void AimAssist::processKillauraAttack() {
   m_kaNextAtkAt = now + kScriptAttackDelayMs +
                   randomFloat(-kScriptDelayRndMs, kScriptDelayRndMs);
 
+  // A queued crit must still be falling at execution time. This removes the
+  // occasional hit that fired right after landing / while ascending, which
+  // looked like a delayed non-crit and felt "stuck".
+  if (request.crit &&
+      (gameecs::hasOnGround(player) || m_kaCritMotionY >= 0.0f)) {
+    m_kaNextAtkAt = 0;
+    return;
+  }
+
   // Crit sprint reset: only for the attack call itself, then restore in the
   // same tick. The auth-input packet for this tick already has every sprint
   // bit cleared, so the server sees a clean crit without losing sprint.
   bool sprintWasOn = false;
   if (request.crit) {
     gameecs::MoveInputState input{};
-    sprintWasOn = gameecs::readMoveInput(player, input) && input.sprinting;
+    sprintWasOn =
+        (gameecs::readMoveInput(player, input) && input.sprinting) ||
+        m_kaCritSprinting;
     gameecs::setMoveSprinting(player, false);
     gameecs::setSprintingFlag(player, false);
   }
@@ -2680,6 +2687,8 @@ void AimAssist::processKillauraAttack() {
   if (request.crit && sprintWasOn) {
     gameecs::setMoveSprinting(player, true);
     gameecs::setSprintingFlag(player, true);
+    m_kaSprintRestoreUntil =
+        now + static_cast<int64_t>(randomFloat(180.0f, 300.0f));
   }
 
   if (!attacked) {
@@ -2687,12 +2696,13 @@ void AimAssist::processKillauraAttack() {
     return;
   }
 
-  aimbot::diagLog(kTag,
-                  "ka hit vy=%.3f fall=%.3f room=%.2f dist=%.2f crit=%d",
-                  static_cast<double>(m_kaCritMotionY),
-                  static_cast<double>(m_kaCritFallDistance),
-                  static_cast<double>(kaFallRoom(player)),
-                  static_cast<double>(hitDistance), request.crit ? 1 : 0);
+  aimbot::diagLog(
+      kTag, "ka hit vy=%.3f fall=%.3f room=%.2f dist=%.2f crit=%d sprint=%d",
+      static_cast<double>(m_kaCritMotionY),
+      static_cast<double>(m_kaCritFallDistance),
+      static_cast<double>(kaFallRoom(player)),
+      static_cast<double>(hitDistance), request.crit ? 1 : 0,
+      sprintWasOn ? 1 : 0);
 
   if (request.crit) {
     m_kaLastCritAt = now;

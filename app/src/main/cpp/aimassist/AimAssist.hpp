@@ -551,6 +551,7 @@ private:
   bool m_kaLastSentYawInit = false;
   int m_kaSprintResetTicks = 0;
   int64_t m_kaSprintPacketSuppressUntil = 0;
+  int64_t m_kaSprintRestoreUntil = 0;
   bool m_kaTickRotationSaved = false;
   ViewAngles m_kaTickSavedRotation{};
   bool m_kaTickSprintCaptured = false;
