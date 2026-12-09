@@ -110,8 +110,7 @@ uintptr_t virtualFunction(void *object, size_t index) {
 }
 
 bool inventoryItems(void *inventory, uintptr_t &begin, uintptr_t &end);
-void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable,
-                         int depth);
+void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable);
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack);
 bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot);
@@ -297,12 +296,11 @@ void dumpInventory(void *player, void *inventory) {
   }
 }
 
-void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable,
-                         int depth) {
-  if (!root || !requestBuilderVtable || depth < 0) return nullptr;
+void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable) {
+  if (!root || !requestBuilderVtable) return nullptr;
   const uintptr_t base = reinterpret_cast<uintptr_t>(root);
-  // The builder is normally a direct field of LocalPlayer / ClientInstance.
-  // One shallow child level covers builds where it sits behind a manager.
+  // Only scan direct fields. A recursive scan used per-field process_vm_readv
+  // and could block the game thread long enough for Android to kill the app.
   for (uintptr_t offset = 0; offset < 0x3000; offset += sizeof(uintptr_t)) {
     uintptr_t candidate = 0;
     if (!readPointer(base + offset, candidate)) continue;
@@ -310,13 +308,6 @@ void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable,
     if (!aimbot::mem::read(candidate, vtable)) continue;
     if (vtable == requestBuilderVtable) {
       return reinterpret_cast<void *>(candidate);
-    }
-    if (depth > 0 &&
-        aimbot::mem::isGameAddress(reinterpret_cast<void *>(vtable))) {
-      if (void *nested = findRequestBuilder(reinterpret_cast<void *>(candidate),
-                                             requestBuilderVtable, depth - 1)) {
-        return nested;
-      }
     }
   }
   return nullptr;
@@ -343,11 +334,25 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
       reinterpret_cast<const void *>(playerVtable));
   if (!base) return false;
   const uintptr_t vtable = base + kRequestBuilderVtable;
-  void *builder = findRequestBuilder(player, vtable, 1);
-  if (!builder) builder = findRequestBuilder(client, vtable, 1);
+  void *builder = findRequestBuilder(player, vtable);
+  if (!builder) builder = findRequestBuilder(client, vtable);
   if (!builder) {
     diagLog(kTag, "server path: request builder not found (player=%p client=%p)",
             player, client);
+    return false;
+  }
+
+  uintptr_t netManager = 0;
+  uintptr_t requestData = 0;
+  uint8_t started = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x10, netManager);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, requestData);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x58, started);
+  if (!aimbot::mem::isPlausiblePointer(netManager) ||
+      !aimbot::mem::isPlausiblePointer(requestData)) {
+    diagLog(kTag, "server path: invalid builder=%p net=%p data=%p started=%u",
+            builder, reinterpret_cast<void *>(netManager),
+            reinterpret_cast<void *>(requestData), started);
     return false;
   }
 
@@ -386,9 +391,17 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
     return false;
   }
 
+  diagLog(kTag,
+          "server path: builder=%p net=%p data=%p started=%u action=%p "
+          "src=%u/%u dst=%u/%u",
+          builder, reinterpret_cast<void *>(netManager),
+          reinterpret_cast<void *>(requestData), started, action,
+          src.container, src.slot, dst.container, dst.slot);
   reinterpret_cast<RequestLifecycleFn>(base + kBeginRequest)(builder);
+  diagLog(kTag, "server path: begin done");
   reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
                                                                  &action);
+  diagLog(kTag, "server path: add done");
   reinterpret_cast<RequestLifecycleFn>(base + kEndRequest)(builder);
   diagLog(kTag, "server swap request slot=%d offhand=%d netId=%u", sourceSlot,
           offhandSlot, sourceNetId);
