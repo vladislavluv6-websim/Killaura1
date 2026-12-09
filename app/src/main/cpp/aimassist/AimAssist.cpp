@@ -1492,6 +1492,7 @@ void AimAssist::kaReset() {
   m_kaLastSentPitch = 0.0f;
   m_kaLastSentYawInit = false;
   m_kaSprintResetTicks = 0;
+  m_kaSprintPacketSuppressUntil = 0;
   m_kaTickRotationSaved = false;
   m_kaTickSavedRotation = {};
   m_kaTickSprintCaptured = false;
@@ -2110,6 +2111,18 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   auto *rot = reinterpret_cast<float *>(
       static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
 
+  // Keep sprint off for a short server-visible window around the crit hit.
+  // This avoids the one-packet on/off/on pulse while the local sprint state
+  // is restored immediately after the attack call.
+  if (settings.onlyCrit && nowMs() < m_kaSprintPacketSuppressUntil) {
+    auto *bits = reinterpret_cast<uint64_t *>(
+        static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
+    bits[4 >> 6] &= ~(1ULL << (4 & 63));   // SPRINT_DOWN
+    bits[20 >> 6] &= ~(1ULL << (20 & 63)); // SPRINTING
+    bits[25 >> 6] &= ~(1ULL << (25 & 63)); // START_SPRINTING
+    bits[26 >> 6] |= 1ULL << (26 & 63);    // STOP_SPRINTING
+  }
+
   if (!m_kaPending.valid || !m_kaPending.actor) return true;
 
   void *player = m_bridge.getLocalPlayer();
@@ -2173,6 +2186,10 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const float validationExpand = settings.killauraHitExpand +
                                  (settings.killauraAttackTargetPurpose ? 0.2f
                                                                        : 0.0f);
+  const float attackTestExpand =
+      settings.onlyCrit ? 0.0f : validationExpand;
+  const float wallExpand =
+      settings.onlyCrit ? 0.0f : settings.killauraHitExpand;
 
   // Continuous pose: instead of snapping to the target every packet, move a
   // persistent angle toward it with a randomized speed/acceleration and a
@@ -2246,7 +2263,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       clampf(m_kaPosePitch + randomFloat(-noise * 0.7f, noise * 0.7f),
              -89.9f, 89.9f);
   for (int attempt = 0; attempt < 6; ++attempt) {
-    if (kaRayAabb(eye, targetYaw, targetPitch, box, validationExpand) <
+    if (kaRayAabb(eye, targetYaw, targetPitch, box, attackTestExpand) <
         1.0e8f) {
       break;
     }
@@ -2258,6 +2275,28 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   }
   m_kaPoseYaw = targetYaw;
   m_kaPosePitch = targetPitch;
+
+  // Attack hit point must lie on the exact sent ray inside the real hitbox.
+  // Passing an offset/centre point that does not match yaw/pitch is an
+  // immediate server-side hit-vector mismatch.
+  Vec3 attackHitPoint = m_kaPending.centerPoint;
+  {
+    const float t = kaRayAabb(eye, targetYaw, targetPitch, box, 0.0f);
+    if (t < 1.0e8f) {
+      const float yr = targetYaw * kDegToRad;
+      const float pr = targetPitch * kDegToRad;
+      const float cp = std::cos(pr);
+      attackHitPoint.x = eye.x - std::sin(yr) * cp * t;
+      attackHitPoint.y = eye.y - std::sin(pr) * t;
+      attackHitPoint.z = eye.z + std::cos(yr) * cp * t;
+      attackHitPoint.x =
+          clampf(attackHitPoint.x, box.min.x, box.max.x);
+      attackHitPoint.y =
+          clampf(attackHitPoint.y, box.min.y, box.max.y);
+      attackHitPoint.z =
+          clampf(attackHitPoint.z, box.min.z, box.max.z);
+    }
+  }
 
   const float realYaw = rot[1];
 
@@ -2437,7 +2476,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
 
   // Never hit through blocks, regardless of the UI toggle.
   if (kaWallBeforeHit(player, eye, targetYaw, targetPitch, box,
-                      settings.killauraHitExpand)) {
+                      wallExpand)) {
     static std::atomic<int> s_wallRejects{0};
     if (s_wallRejects.fetch_add(1, std::memory_order_relaxed) < 12) {
       aimbot::diagLog(kTag, "ka wall reject dist=%.2f",
@@ -2502,8 +2541,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     }
     m_kaAttackRequest.actor = target;
     m_kaAttackRequest.player = player;
-    m_kaAttackRequest.hit =
-        settings.onlyCrit ? m_kaPending.centerPoint : m_kaPending.aimPoint;
+    m_kaAttackRequest.hit = attackHitPoint;
     m_kaAttackRequest.yaw = targetYaw;
     m_kaAttackRequest.pitch = targetPitch;
     m_kaAttackRequest.atMs = now;
@@ -2512,6 +2550,10 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     // whose auth-input packet had its sprint bits stripped. Timing jitter is
     // provided by the 20-120 ms pre-queue hold instead.
     m_kaAttackRequest.delayTicks = 0;
+    if (settings.onlyCrit) {
+      m_kaSprintPacketSuppressUntil =
+          now + static_cast<int64_t>(randomFloat(90.0f, 160.0f));
+    }
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
     m_kaAimOffsetUntil = 0;
@@ -2593,14 +2635,19 @@ void AimAssist::processKillauraAttack() {
   // Re-check line of sight at execution time: the target may have stepped
   // behind a block between packet write and the next game tick. Validate the
   // exact angles that were sent, not the idealised aim point.
-  const float hitExpand = settings.killauraHitExpand +
-                          (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
+  const float hitExpand =
+      settings.onlyCrit
+          ? 0.0f
+          : settings.killauraHitExpand +
+                (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
+  const float execWallExpand =
+      settings.onlyCrit ? 0.0f : settings.killauraHitExpand;
   if (kaRayAabb(eye, request.yaw, request.pitch, box, hitExpand) >= 1.0e8f) {
     m_kaNextAtkAt = 0;
     return;
   }
   if (kaWallBeforeHit(player, eye, request.yaw, request.pitch, box,
-                      settings.killauraHitExpand)) {
+                      execWallExpand)) {
     m_kaNextAtkAt = 0;
     return;
   }

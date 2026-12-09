@@ -550,6 +550,7 @@ private:
   float m_kaLastSentPitch = 0.0f;
   bool m_kaLastSentYawInit = false;
   int m_kaSprintResetTicks = 0;
+  int64_t m_kaSprintPacketSuppressUntil = 0;
   bool m_kaTickRotationSaved = false;
   ViewAngles m_kaTickSavedRotation{};
   bool m_kaTickSprintCaptured = false;
