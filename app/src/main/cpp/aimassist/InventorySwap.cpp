@@ -30,9 +30,10 @@ constexpr size_t kItemGetDescriptionIdVtableIndex = 5;
 // hardcoding another object-graph offset.
 constexpr uintptr_t kRequestBuilderVtable = 0x13d21C98;
 constexpr uintptr_t kMakeSwapAction = 0x10134D28;
-constexpr uintptr_t kBeginRequest = 0x1008F980;
+constexpr uintptr_t kInitRequest = 0x1008E788;
 constexpr uintptr_t kAddRequestAction = 0x1008FA6C;
-constexpr uintptr_t kEndRequest = 0x1008F9F8;
+constexpr uintptr_t kTakeRequest = 0x1008E948;
+constexpr uintptr_t kFlushRequests = 0x1008F834;
 constexpr uintptr_t kItemStackNetId = 0x80;
 constexpr uintptr_t kItemStackNetIdTag = 0x90;
 constexpr uint8_t kContainerCombinedHotbarAndInventory = 12;
@@ -57,6 +58,7 @@ static_assert(sizeof(ItemStackRequestSlotInfo) == 0x28,
 
 using MakeSwapActionFn = void (*)(void **out, const ItemStackRequestSlotInfo *src,
                                   const ItemStackRequestSlotInfo *dst);
+using InitRequestFn = void (*)(void *builder, uint8_t clientSide);
 using RequestLifecycleFn = void (*)(void *builder);
 using AddRequestActionFn = void (*)(void *builder, void **action);
 
@@ -343,16 +345,10 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
   }
 
   uintptr_t netManager = 0;
-  uintptr_t requestData = 0;
-  uint8_t started = 0;
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x10, netManager);
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, requestData);
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x58, started);
-  if (!aimbot::mem::isPlausiblePointer(netManager) ||
-      !aimbot::mem::isPlausiblePointer(requestData)) {
-    diagLog(kTag, "server path: invalid builder=%p net=%p data=%p started=%u",
-            builder, reinterpret_cast<void *>(netManager),
-            reinterpret_cast<void *>(requestData), started);
+  if (!aimbot::mem::isPlausiblePointer(netManager)) {
+    diagLog(kTag, "server path: invalid builder=%p net=%p", builder,
+            reinterpret_cast<void *>(netManager));
     return false;
   }
 
@@ -391,18 +387,31 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
     return false;
   }
 
+  reinterpret_cast<InitRequestFn>(base + kInitRequest)(builder, 1);
+  uintptr_t requestData = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, requestData);
+  if (!aimbot::mem::isPlausiblePointer(requestData)) {
+    diagLog(kTag, "server path: init failed builder=%p data=%p", builder,
+            reinterpret_cast<void *>(requestData));
+    return false;
+  }
   diagLog(kTag,
-          "server path: builder=%p net=%p data=%p started=%u action=%p "
-          "src=%u/%u dst=%u/%u",
+          "server path: builder=%p net=%p data=%p action=%p src=%u/%u "
+          "dst=%u/%u",
           builder, reinterpret_cast<void *>(netManager),
-          reinterpret_cast<void *>(requestData), started, action,
-          src.container, src.slot, dst.container, dst.slot);
-  reinterpret_cast<RequestLifecycleFn>(base + kBeginRequest)(builder);
-  diagLog(kTag, "server path: begin done");
+          reinterpret_cast<void *>(requestData), action, src.container, src.slot,
+          dst.container, dst.slot);
   reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
                                                                  &action);
+  if (action) {
+    diagLog(kTag, "server path: action rejected type=%u",
+            static_cast<unsigned>(reinterpret_cast<uint8_t *>(action)[8]));
+    return false;
+  }
   diagLog(kTag, "server path: add done");
-  reinterpret_cast<RequestLifecycleFn>(base + kEndRequest)(builder);
+  reinterpret_cast<RequestLifecycleFn>(base + kTakeRequest)(builder);
+  diagLog(kTag, "server path: take done");
+  reinterpret_cast<RequestLifecycleFn>(base + kFlushRequests)(builder);
   diagLog(kTag, "server swap request slot=%d offhand=%d netId=%u", sourceSlot,
           offhandSlot, sourceNetId);
   return true;
