@@ -1538,8 +1538,8 @@ void AimAssist::kaReset() {
   m_kaCritWindowJitterMs = static_cast<int64_t>(randomFloat(90.0f, 175.0f));
   m_kaJumpCooldownBaseMs = static_cast<int64_t>(randomFloat(320.0f, 410.0f));
   m_kaJumpCooldownJitterMs = static_cast<int64_t>(randomFloat(90.0f, 230.0f));
-  m_kaMissChance = randomFloat(3.0f, 6.5f);
-  m_kaMissForceAfter = 18 + static_cast<int>(randomFloat(0.0f, 13.0f));
+  m_kaMissChance = randomFloat(1.5f, 3.5f);
+  m_kaMissForceAfter = 35 + static_cast<int>(randomFloat(0.0f, 26.0f));
   m_kaHitsSinceMiss = 0;
   m_kaMissRolled = false;
   m_kaMissThisAttempt = false;
@@ -1620,7 +1620,14 @@ bool AimAssist::kaWallBeforeHit(void *player, const Vec3 &eye, float yaw,
   hit.x = eye.x - std::sin(yr) * cp * tHit;
   hit.y = eye.y - std::sin(pr) * tHit;
   hit.z = eye.z + std::cos(yr) * cp * tHit;
-  return !m_bridge.hasLineOfSight(player, eye, hit);
+  if (!m_bridge.hasLineOfSight(player, eye, hit)) return true;
+  // Also require line of sight to the body centre. Without this, the 4-7
+  // degree edge offset can peek around a corner/wall while the body is fully
+  // covered and still register a hit.
+  const Vec3 center{(box.min.x + box.max.x) * 0.5f,
+                    (box.min.y + box.max.y) * 0.5f,
+                    (box.min.z + box.max.z) * 0.5f};
+  return !m_bridge.hasLineOfSight(player, eye, center);
 }
 
 void AimAssist::kaUpdateCritState(void *player, const Settings &settings,
@@ -2055,6 +2062,9 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   }
 
   const Vec3 aimPoint = kaPatternPoint(best, settings, now);
+  const Vec3 centerPoint{(bestBox.min.x + bestBox.max.x) * 0.5f,
+                         (bestBox.min.y + bestBox.max.y) * 0.5f,
+                         (bestBox.min.z + bestBox.max.z) * 0.5f};
   m_eye = eye;
   const Angles aim = calculateAnglesToPoint(aimPoint);
   const float targetYaw =
@@ -2079,20 +2089,10 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   }
   m_kaPending.actor = best;
   m_kaPending.aimPoint = aimPoint;
+  m_kaPending.centerPoint = centerPoint;
   m_kaPending.yaw = targetYaw;
   m_kaPending.pitch = targetPitch;
   m_kaPending.valid = true;
-
-  // Smart/OnlyCrit sprint reset, as in ProtoHax Killaura20: while falling and
-  // still sprinting, ask for two input ticks without sprint. The actual
-  // suppression happens in prepareKillauraTick() before the movement tick.
-  if (!m_kaCritOnGround && m_kaCritSprinting &&
-      m_kaSprintResetTicks == 0 && !m_kaTickSprintRestorePending) {
-    if (kaReach(eye, bestBox) <= settings.killauraTargetRange) {
-      m_kaSprintResetTicks =
-          1 + static_cast<int>(randomFloat(0.0f, 3.999f));
-    }
-  }
 
   // The scheduler commits this aim through prepareKillauraTick right before
   // the movement tick; the camera is restored only after the auth-input
@@ -2138,6 +2138,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   // re-derived here. No clamping/prediction, exactly like the script.
   const Vec3 aimPoint = m_kaPending.aimPoint;
   const Angles aimNow = calculateAnglesToPoint(aimPoint);
+  const Angles centerNow = calculateAnglesToPoint(m_kaPending.centerPoint);
   ViewAngles current{};
   m_bridge.getViewAngles(player, current);
   float noise = settings.killauraAimNoise;
@@ -2250,9 +2251,10 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       break;
     }
     targetYaw = normalizeYaw(
-        targetYaw + shortestDelta(targetYaw, aimNow.yaw) * 0.40f);
+        targetYaw + shortestDelta(targetYaw, centerNow.yaw) * 0.45f);
     targetPitch = clampf(
-        targetPitch + (aimNow.pitch - targetPitch) * 0.40f, -89.9f, 89.9f);
+        targetPitch + (centerNow.pitch - targetPitch) * 0.45f, -89.9f,
+        89.9f);
   }
   m_kaPoseYaw = targetYaw;
   m_kaPosePitch = targetPitch;
@@ -2436,6 +2438,11 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   // Never hit through blocks, regardless of the UI toggle.
   if (kaWallBeforeHit(player, eye, targetYaw, targetPitch, box,
                       settings.killauraHitExpand)) {
+    static std::atomic<int> s_wallRejects{0};
+    if (s_wallRejects.fetch_add(1, std::memory_order_relaxed) < 12) {
+      aimbot::diagLog(kTag, "ka wall reject dist=%.2f",
+                      static_cast<double>(distNow));
+    }
     return true;
   }
 
@@ -2495,20 +2502,16 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     }
     m_kaAttackRequest.actor = target;
     m_kaAttackRequest.player = player;
-    m_kaAttackRequest.hit = m_kaPending.aimPoint;
+    m_kaAttackRequest.hit =
+        settings.onlyCrit ? m_kaPending.centerPoint : m_kaPending.aimPoint;
     m_kaAttackRequest.yaw = targetYaw;
     m_kaAttackRequest.pitch = targetPitch;
     m_kaAttackRequest.atMs = now;
     m_kaAttackRequest.crit = settings.onlyCrit;
+    // No post-queue tick delay for crits: the attack must use the same tick
+    // whose auth-input packet had its sprint bits stripped. Timing jitter is
+    // provided by the 20-120 ms pre-queue hold instead.
     m_kaAttackRequest.delayTicks = 0;
-    if (settings.killauraAttackHumanize && settings.onlyCrit) {
-      const float r = randomFloat(0.0f, 1.0f);
-      if (r < 0.08f) {
-        m_kaAttackRequest.delayTicks = 2;
-      } else if (r < 0.30f) {
-        m_kaAttackRequest.delayTicks = 1;
-      }
-    }
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
     m_kaAimOffsetUntil = 0;
@@ -2609,7 +2612,24 @@ void AimAssist::processKillauraAttack() {
   m_kaNextAtkAt = now + kScriptAttackDelayMs +
                   randomFloat(-kScriptDelayRndMs, kScriptDelayRndMs);
 
+  // Crit sprint reset: only for the attack call itself, then restore in the
+  // same tick. The auth-input packet for this tick already has every sprint
+  // bit cleared, so the server sees a clean crit without losing sprint.
+  bool sprintWasOn = false;
+  if (request.crit) {
+    gameecs::MoveInputState input{};
+    sprintWasOn = gameecs::readMoveInput(player, input) && input.sprinting;
+    gameecs::setMoveSprinting(player, false);
+    gameecs::setSprintingFlag(player, false);
+  }
+
   const bool attacked = m_bridge.attackActor(request.actor, request.hit);
+
+  if (request.crit && sprintWasOn) {
+    gameecs::setMoveSprinting(player, true);
+    gameecs::setSprintingFlag(player, true);
+  }
+
   if (!attacked) {
     m_kaNextAtkAt = 0;
     return;

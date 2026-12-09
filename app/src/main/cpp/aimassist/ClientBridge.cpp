@@ -2321,12 +2321,12 @@ bool ClientBridge::hasLineOfSight(void *player, const Vec3 &from,
       !isPlausiblePointer(dimension) ||
       !safeRead(dimension + 0xD0, region) ||
       !isPlausiblePointer(region)) {
-    return true;
+    return false;
   }
   uintptr_t vtable = 0;
   if (!safeRead(region, vtable) ||
       !mem::isGameAddress(reinterpret_cast<const void *>(vtable))) {
-    return true;
+    return false;
   }
   const uintptr_t fnAddress =
       discoverSolidBlockFn(reinterpret_cast<void *>(region));
@@ -2344,21 +2344,14 @@ bool ClientBridge::hasLineOfSight(void *player, const Vec3 &from,
   if (!fnAddress) return false;
 
   // Более плотная выборка для надёжной проверки блоков на линии.
-  int steps = static_cast<int>(std::ceil(distance / 0.20f));
-  steps = std::max(4, std::min(steps, 128));
+  int steps = static_cast<int>(std::ceil(distance / 0.08f));
+  steps = std::max(8, std::min(steps, 192));
   const auto isSolid = reinterpret_cast<IsSolidBlockingBlockFn>(fnAddress);
 
   int32_t prevX = INT32_MIN;
   int32_t prevY = INT32_MIN;
   int32_t prevZ = INT32_MIN;
-  const int32_t sourceX = static_cast<int32_t>(std::floor(from.x));
-  const int32_t sourceY = static_cast<int32_t>(std::floor(from.y));
-  const int32_t sourceZ = static_cast<int32_t>(std::floor(from.z));
-  const int32_t targetX = static_cast<int32_t>(std::floor(to.x));
-  const int32_t targetY = static_cast<int32_t>(std::floor(to.y));
-  const int32_t targetZ = static_cast<int32_t>(std::floor(to.z));
-
-  for (int step = 1; step < steps; ++step) {
+  for (int step = 1; step <= steps; ++step) {
     const float t = static_cast<float>(step) / static_cast<float>(steps);
     const int32_t x = static_cast<int32_t>(
         std::floor(from.x + dx * t));
@@ -2366,11 +2359,7 @@ bool ClientBridge::hasLineOfSight(void *player, const Vec3 &from,
         std::floor(from.y + dy * t));
     const int32_t z = static_cast<int32_t>(
         std::floor(from.z + dz * t));
-    if ((x == prevX && y == prevY && z == prevZ) ||
-        (x == sourceX && y == sourceY && z == sourceZ) ||
-        (x == targetX && y == targetY && z == targetZ)) {
-      continue;
-    }
+    if (x == prevX && y == prevY && z == prevZ) continue;
     prevX = x;
     prevY = y;
     prevZ = z;

@@ -360,6 +360,7 @@ private:
   struct KaPending {
     void *actor = nullptr;
     Vec3 aimPoint{};
+    Vec3 centerPoint{};
     float yaw = 0.0f;
     float pitch = 0.0f;
     bool valid = false;
