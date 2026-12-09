@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <cstring>
 
 #include "ClientBridge.hpp"
 #include "DiagLog.hpp"
@@ -22,6 +23,42 @@ constexpr int kOffhandSlotPreferred = 1;
 constexpr size_t kSetOffhandSlotVtableIndex = 79;
 constexpr size_t kSetItemVtableIndex = 13;
 constexpr size_t kItemGetDescriptionIdVtableIndex = 5;
+
+// 1.26.60.4, ARM64. Modern ItemStackRequest path: the client-side request
+// builder is owned by ItemStackNetManagerClient. Its vptr is stable inside
+// libminecraftpe, so we locate the live builder by pointer scan instead of
+// hardcoding another object-graph offset.
+constexpr uintptr_t kRequestBuilderVtable = 0x13d21C98;
+constexpr uintptr_t kMakeSwapAction = 0x10134D28;
+constexpr uintptr_t kBeginRequest = 0x1008F980;
+constexpr uintptr_t kAddRequestAction = 0x1008FA6C;
+constexpr uintptr_t kEndRequest = 0x1008F9F8;
+constexpr uintptr_t kItemStackNetId = 0x80;
+constexpr uintptr_t kItemStackNetIdTag = 0x90;
+constexpr uint8_t kContainerCombinedHotbarAndInventory = 12;
+constexpr uint8_t kContainerOffhand = 34;
+
+struct ItemStackNetIdVariant {
+  uint8_t bytes[0x18];
+};
+
+struct ItemStackRequestSlotInfo {
+  uint8_t container;       // +0x00 ContainerEnumName
+  uint8_t pad0[3];
+  uint32_t dynamicId;      // +0x04
+  uint8_t hasDynamicId;    // +0x08
+  uint8_t pad1[3];
+  uint8_t slot;            // +0x0c
+  uint8_t pad2[3];
+  ItemStackNetIdVariant netId; // +0x10
+};
+static_assert(sizeof(ItemStackRequestSlotInfo) == 0x28,
+              "ItemStackRequestSlotInfo must match 1.26.60 ABI");
+
+using MakeSwapActionFn = void (*)(void **out, const ItemStackRequestSlotInfo *src,
+                                  const ItemStackRequestSlotInfo *dst);
+using RequestLifecycleFn = void (*)(void *builder);
+using AddRequestActionFn = void (*)(void *builder, void **action);
 
 const char *const kTag = "AutoSwap";
 
@@ -73,6 +110,11 @@ uintptr_t virtualFunction(void *object, size_t index) {
 }
 
 bool inventoryItems(void *inventory, uintptr_t &begin, uintptr_t &end);
+void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable,
+                         int depth);
+bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
+                  const void *stack);
+bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot);
 
 bool isEmptyStack(const void *stack) {
   if (!stack) return true;
@@ -255,6 +297,104 @@ void dumpInventory(void *player, void *inventory) {
   }
 }
 
+void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable,
+                         int depth) {
+  if (!root || !requestBuilderVtable || depth < 0) return nullptr;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(root);
+  // The builder is normally a direct field of LocalPlayer / ClientInstance.
+  // One shallow child level covers builds where it sits behind a manager.
+  for (uintptr_t offset = 0; offset < 0x3000; offset += sizeof(uintptr_t)) {
+    uintptr_t candidate = 0;
+    if (!readPointer(base + offset, candidate)) continue;
+    uintptr_t vtable = 0;
+    if (!aimbot::mem::read(candidate, vtable)) continue;
+    if (vtable == requestBuilderVtable) {
+      return reinterpret_cast<void *>(candidate);
+    }
+    if (depth > 0 &&
+        aimbot::mem::isGameAddress(reinterpret_cast<void *>(vtable))) {
+      if (void *nested = findRequestBuilder(reinterpret_cast<void *>(candidate),
+                                             requestBuilderVtable, depth - 1)) {
+        return nested;
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
+                  const void *stack) {
+  std::memset(&out, 0, sizeof(out));
+  out.container = container;
+  out.slot = slot;
+  if (!stack) return false;
+  return aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
+                           out.netId.bytes, sizeof(out.netId.bytes));
+}
+
+bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
+  if (!player || sourceSlot < 0) return false;
+  void *client = ClientBridge::instance().getClientInstance();
+  uintptr_t playerVtable = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
+    return false;
+  }
+  const uintptr_t base = aimbot::mem::gameBase(
+      reinterpret_cast<const void *>(playerVtable));
+  if (!base) return false;
+  const uintptr_t vtable = base + kRequestBuilderVtable;
+  void *builder = findRequestBuilder(player, vtable, 1);
+  if (!builder) builder = findRequestBuilder(client, vtable, 1);
+  if (!builder) {
+    diagLog(kTag, "server path: request builder not found (player=%p client=%p)",
+            player, client);
+    return false;
+  }
+
+  void *inventory = playerInventory(player);
+  void *source = itemAt(inventory, sourceSlot);
+  void *offhand = const_cast<void *>(offhandItem(player));
+  if (!source || !offhand) return false;
+
+  uint32_t sourceNetId = 0;
+  int32_t sourceTag = -1;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(source) + kItemStackNetId,
+                    sourceNetId);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(source) + kItemStackNetIdTag,
+                    sourceTag);
+  if (sourceTag < 0 || (sourceTag == 0 && sourceNetId == 0)) {
+    diagLog(kTag, "server path: source has no server net id (tag=%d id=%u)",
+            sourceTag, sourceNetId);
+    return false;
+  }
+
+  ItemStackRequestSlotInfo src{};
+  ItemStackRequestSlotInfo dst{};
+  if (!fillSlotInfo(src, kContainerCombinedHotbarAndInventory,
+                    static_cast<uint8_t>(sourceSlot), source) ||
+      !fillSlotInfo(dst, kContainerOffhand, static_cast<uint8_t>(offhandSlot),
+                    offhand)) {
+    diagLog(kTag, "server path: slot info read failed");
+    return false;
+  }
+
+  void *action = nullptr;
+  reinterpret_cast<MakeSwapActionFn>(base + kMakeSwapAction)(&action, &src,
+                                                             &dst);
+  if (!action) {
+    diagLog(kTag, "server path: action allocation failed");
+    return false;
+  }
+
+  reinterpret_cast<RequestLifecycleFn>(base + kBeginRequest)(builder);
+  reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
+                                                                 &action);
+  reinterpret_cast<RequestLifecycleFn>(base + kEndRequest)(builder);
+  diagLog(kTag, "server swap request slot=%d offhand=%d netId=%u", sourceSlot,
+          offhandSlot, sourceNetId);
+  return true;
+}
+
 bool rawSwapStacks(void *a, void *b) {
   if (!a || !b || a == b) return false;
   unsigned char left[kItemStackSize]{};
@@ -358,6 +498,8 @@ void InventorySwap::update() {
       setError(-2);
       return;
     }
+    const bool serverSynced =
+        sendSwapRequest(player, source, offhandSlotIndex(player));
     // Атомарный обмен hand <-> исходный слот: ни временный слот, ни
     // пустой ItemStack не нужны, и предмет не может «потеряться».
     if (!rawSwapStacks(const_cast<void *>(hand), sourceItem)) {
@@ -367,8 +509,8 @@ void InventorySwap::update() {
     }
     notifyOffhand(player);
     setEquipped(source);
-    diagLog(kTag, "raw equipped totem from slot %d; previous offhand in slot",
-            source);
+    diagLog(kTag, "equipped totem from slot %d (server=%d)", source,
+            serverSynced ? 1 : 0);
     return;
   }
 
@@ -384,7 +526,12 @@ void InventorySwap::update() {
   if (original < 0) {
     const int empty = findEmptySlot(inventory, -1);
     void *target = empty >= 0 ? itemAt(inventory, empty) : nullptr;
-    if (!target || !rawSwapStacks(const_cast<void *>(hand), target)) {
+    if (!target) {
+      setError(-2);
+      return;
+    }
+    sendSwapRequest(player, empty, offhandSlotIndex(player));
+    if (!rawSwapStacks(const_cast<void *>(hand), target)) {
       setError(-2);
       return;
     }
@@ -397,12 +544,18 @@ void InventorySwap::update() {
   }
 
   void *returnedItem = itemAt(inventory, original);
-  if (!returnedItem ||
-      !rawSwapStacks(const_cast<void *>(hand), returnedItem)) {
+  if (!returnedItem) {
+    setError(-2);
+    return;
+  }
+  const bool serverSynced =
+      sendSwapRequest(player, original, offhandSlotIndex(player));
+  if (!rawSwapStacks(const_cast<void *>(hand), returnedItem)) {
     setError(-2);
     return;
   }
   notifyOffhand(player);
+  diagLog(kTag, "server restore=%d", serverSynced ? 1 : 0);
   g_originalSlot.store(-1, std::memory_order_relaxed);
   g_lastResult.store(2, std::memory_order_relaxed);
   g_status.store(0, std::memory_order_relaxed);
