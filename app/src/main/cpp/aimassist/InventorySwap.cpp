@@ -30,10 +30,12 @@ constexpr size_t kItemGetDescriptionIdVtableIndex = 5;
 // hardcoding another object-graph offset.
 constexpr uintptr_t kRequestBuilderVtable = 0x13d21C98;
 constexpr uintptr_t kMakeSwapAction = 0x10134D28;
+constexpr uintptr_t kBeginRequest = 0x1008F980;
 constexpr uintptr_t kInitRequest = 0x1008E788;
 constexpr uintptr_t kAddRequestAction = 0x1008FA6C;
 constexpr uintptr_t kTakeRequest = 0x1008E948;
 constexpr uintptr_t kFlushRequests = 0x1008F834;
+constexpr uintptr_t kEndRequest = 0x1008F9F8;
 constexpr uintptr_t kItemStackNetId = 0x80;
 constexpr uintptr_t kItemStackNetIdTag = 0x90;
 constexpr uint8_t kContainerCombinedHotbarAndInventory = 12;
@@ -387,6 +389,7 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
     return false;
   }
 
+  reinterpret_cast<RequestLifecycleFn>(base + kBeginRequest)(builder);
   reinterpret_cast<InitRequestFn>(base + kInitRequest)(builder, 1);
   uintptr_t requestData = 0;
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, requestData);
@@ -412,6 +415,7 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
   reinterpret_cast<RequestLifecycleFn>(base + kTakeRequest)(builder);
   diagLog(kTag, "server path: take done");
   reinterpret_cast<RequestLifecycleFn>(base + kFlushRequests)(builder);
+  reinterpret_cast<RequestLifecycleFn>(base + kEndRequest)(builder);
   diagLog(kTag, "server swap request slot=%d offhand=%d netId=%u", sourceSlot,
           offhandSlot, sourceNetId);
   return true;
@@ -529,7 +533,7 @@ void InventorySwap::update() {
       setError(-2);
       return;
     }
-    notifyOffhand(player);
+    if (!serverSynced) notifyOffhand(player);
     setEquipped(source);
     diagLog(kTag, "equipped totem from slot %d (server=%d)", source,
             serverSynced ? 1 : 0);
@@ -576,7 +580,7 @@ void InventorySwap::update() {
     setError(-2);
     return;
   }
-  notifyOffhand(player);
+  if (!serverSynced) notifyOffhand(player);
   diagLog(kTag, "server restore=%d", serverSynced ? 1 : 0);
   g_originalSlot.store(-1, std::memory_order_relaxed);
   g_lastResult.store(2, std::memory_order_relaxed);
