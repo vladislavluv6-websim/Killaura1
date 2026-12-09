@@ -1697,7 +1697,7 @@ bool AimAssist::kaCritReady(const Settings &settings) const {
   // that moved the hit onto the landing edge and was the main source of
   // "sometimes it does not hit". One negative tick is enough for Bedrock.
   const float vyLimit =
-      settings.killauraCritPrecise ? std::max(m_kaCritFallGate, -0.03f)
+      settings.killauraCritPrecise ? std::max(m_kaCritFallGate, -0.01f)
                                    : 0.01f;
   const float fall = (m_kaCritHasFallDistance ? m_kaCritFallDistance : 0.0f) +
                      (m_kaCritMotionY < 0.0f ? -m_kaCritMotionY : 0.0f);
@@ -1717,7 +1717,7 @@ int AimAssist::kaCritLead(const Settings &settings) const {
     return 1000000;
   }
   const float vyLimit =
-      settings.killauraCritPrecise ? std::max(m_kaCritFallGate, -0.03f)
+      settings.killauraCritPrecise ? std::max(m_kaCritFallGate, -0.01f)
                                    : 0.01f;
   float vy = m_kaCritMotionY;
   float fall = m_kaCritHasFallDistance ? m_kaCritFallDistance : 0.0f;
@@ -2414,11 +2414,15 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   // the attack can ride this tick exactly as in ProtoHax Killaura20. Do not
   // add a fixed rotation->hit settle: it is a recognizable artificial pattern.
   if (settings.onlyCrit) {
-    // Every jump must crit: no ground hits and no deliberate missed jumps.
-    if (!kaCritReady(settings) || landed) return true;
-    // Randomised 480-620 ms crit window: still ~2 hits/s but not one exact
-    // millisecond value repeated for dozens of hits.
-    if (now < m_kaNextCritAt) return true;
+    // One crit per airtime, and hit early in the fall instead of waiting
+    // until the randomised interval expires near the ground.
+    if (!kaCritReady(settings) || landed || m_kaCritDoneInAir) return true;
+    const float room = m_kaGroundValid ? kaFallRoom(player) : 99.0f;
+    const bool earlyFall = !m_kaGroundValid || room >= 0.40f;
+    if (!earlyFall) {
+      if (now < m_kaNextCritAt) return true;
+      if (m_kaGroundValid && room < 0.30f) return true;
+    }
   } else {
     if (now < m_kaNextAtkAt) return true;
   }
@@ -2463,6 +2467,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       m_kaMissRolled = false;
       m_kaMissThisAttempt = false;
       m_kaHitsSinceMiss = 0;
+      m_kaCritDoneInAir = true;
       m_kaHoldScheduled = false;
       m_kaAttackHoldUntil = 0;
       m_kaNextCritAt = now + 420 +
@@ -2499,7 +2504,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       m_kaHoldScheduled = true;
       if (randomFloat(0.0f, 1.0f) < m_kaHoldChance) {
         m_kaAttackHoldUntil =
-            now + static_cast<int64_t>(randomFloat(20.0f, 120.0f));
+            now + static_cast<int64_t>(randomFloat(10.0f, 60.0f));
       }
     }
     if (now < m_kaAttackHoldUntil) return true;
