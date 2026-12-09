@@ -1512,6 +1512,28 @@ void AimAssist::kaReset() {
   m_kaAimOffsetYaw = 0.0f;
   m_kaAimOffsetPitch = 0.0f;
   m_kaAimOffsetUntil = 0;
+  m_kaPoseYaw = 0.0f;
+  m_kaPosePitch = 0.0f;
+  m_kaPoseHeadYaw = 0.0f;
+  m_kaPoseInit = false;
+  m_kaHeadInit = false;
+  m_kaPoseAtMs = 0;
+  m_kaTurnDegPerSec = randomFloat(1100.0f, 2300.0f);
+  m_kaWanderAmpYaw = randomFloat(0.6f, 3.0f);
+  m_kaWanderAmpPitch = randomFloat(0.4f, 2.0f);
+  m_kaWanderFreqYaw = randomFloat(0.30f, 1.10f);
+  m_kaWanderFreqPitch = randomFloat(0.22f, 0.90f);
+  m_kaWanderPhaseYaw = randomFloat(0.0f, 6.2831853f);
+  m_kaWanderPhaseYaw2 = randomFloat(0.0f, 6.2831853f);
+  m_kaWanderPhasePitch = randomFloat(0.0f, 6.2831853f);
+  m_kaOrbitPhaseX = randomFloat(0.0f, 6.2831853f);
+  m_kaOrbitPhaseY = randomFloat(0.0f, 6.2831853f);
+  m_kaOrbitPhaseZ = randomFloat(0.0f, 6.2831853f);
+  m_kaOrbitFreqX = randomFloat(0.25f, 0.95f);
+  m_kaOrbitFreqY = randomFloat(0.18f, 0.75f);
+  m_kaOrbitFreqZ = randomFloat(0.22f, 0.85f);
+  m_kaOrbitRadius = randomFloat(0.018f, 0.060f);
+  m_kaMoveRotateDeg = randomFloat(1.2f, 3.5f);
   m_kaArmed = false;
   m_kaOffLead = -1;
   m_kaCritDoneInAir = false;
@@ -1755,6 +1777,16 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
   point.x = m_kaPattern.x + randomFloat(-tremor, tremor);
   point.y = m_kaPattern.y + randomFloat(-tremor, tremor);
   point.z = m_kaPattern.z + randomFloat(-tremor, tremor);
+  if (settings.killauraAttackHumanize) {
+    constexpr float kTau = 6.2831853f;
+    const float ts = static_cast<float>(now) * 0.001f;
+    point.x += m_kaOrbitRadius *
+               std::sin(ts * m_kaOrbitFreqX * kTau + m_kaOrbitPhaseX);
+    point.y += m_kaOrbitRadius * 0.65f *
+               std::cos(ts * m_kaOrbitFreqY * kTau + m_kaOrbitPhaseY);
+    point.z += m_kaOrbitRadius *
+               std::cos(ts * m_kaOrbitFreqZ * kTau + m_kaOrbitPhaseZ);
+  }
   return point;
 }
 
@@ -2071,9 +2103,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const Angles aimNow = calculateAnglesToPoint(aimPoint);
   ViewAngles current{};
   m_bridge.getViewAngles(player, current);
-  const float baseYaw = m_kaLastSentYawInit ? m_kaLastSentYaw : current.yaw;
-  const float yawNow = normalizeYaw(baseYaw + shortestDelta(baseYaw, aimNow.yaw));
-
   float noise = settings.killauraAimNoise;
   if (settings.killauraAttackHumanize) {
     noise *= randomFloat(0.6f, 1.5f);
@@ -2106,43 +2135,110 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const float validationExpand = settings.killauraHitExpand +
                                  (settings.killauraAttackTargetPurpose ? 0.2f
                                                                        : 0.0f);
-  float targetYaw = 0.0f;
-  float targetPitch = 0.0f;
-  // Keep the 4-7 degree offset when the ray still intersects the (expanded)
-  // hitbox; only shrink it for extreme range/edge cases so every jump hits.
-  for (float scale = 1.0f;; scale *= 0.55f) {
-    targetYaw = normalizeYaw(yawNow + biasYaw + offsetYaw * scale +
-                             randomFloat(-noise, noise));
-    targetPitch = clampf(aimNow.pitch + biasPitch + offsetPitch * scale +
-                             randomFloat(-noise * 0.7f, noise * 0.7f),
-                         -89.9f, 89.9f);
-    if (scale <= 0.05f ||
-        kaRayAabb(eye, targetYaw, targetPitch, box, validationExpand) <
-            1.0e8f) {
-      break;
-    }
+
+  // Continuous pose: instead of snapping to the target every packet, move a
+  // persistent angle toward it with a randomized speed/acceleration and a
+  // slow wander. There is always a non-zero step.
+  if (!m_kaPoseInit) {
+    m_kaPoseYaw = current.yaw;
+    m_kaPosePitch = current.pitch;
+    m_kaPoseAtMs = now;
+    m_kaPoseInit = true;
+  }
+  const float dt = clampf(
+      static_cast<float>(now - m_kaPoseAtMs) / 1000.0f, 0.01f, 0.12f);
+  m_kaPoseAtMs = now;
+
+  const float ts = static_cast<float>(now) * 0.001f;
+  float wanderYaw = 0.0f;
+  float wanderPitch = 0.0f;
+  if (human) {
+    constexpr float kTau = 6.2831853f;
+    wanderYaw =
+        m_kaWanderAmpYaw *
+        (std::sin(ts * m_kaWanderFreqYaw * kTau + m_kaWanderPhaseYaw) +
+         0.35f * std::sin(ts * m_kaWanderFreqYaw * 2.7f * kTau +
+                          m_kaWanderPhaseYaw2));
+    wanderPitch =
+        m_kaWanderAmpPitch *
+        std::sin(ts * m_kaWanderFreqPitch * kTau + m_kaWanderPhasePitch);
   }
 
-  // Occasionally keep last packet's angle for one tick: a human reaction
-  // lag / hand not moving at a perfectly constant rate.
-  if (human && m_kaLastSentYawInit &&
-      randomFloat(0.0f, 1.0f) < 0.08f) {
-    targetYaw = m_kaLastSentYaw;
-    targetPitch = m_kaLastSentPitch;
+  const float desiredYaw =
+      normalizeYaw(aimNow.yaw + biasYaw + offsetYaw + wanderYaw);
+  const float desiredPitch =
+      clampf(aimNow.pitch + biasPitch + offsetPitch + wanderPitch, -89.9f,
+             89.9f);
+
+  float stepYaw = shortestDelta(m_kaPoseYaw, desiredYaw) *
+                      randomFloat(0.30f, 0.90f) +
+                  randomFloat(-0.30f, 0.30f);
+  float stepPitch = (desiredPitch - m_kaPosePitch) *
+                        randomFloat(0.25f, 0.85f) +
+                    randomFloat(-0.20f, 0.20f);
+  const float maxYawStep =
+      m_kaTurnDegPerSec * dt * randomFloat(0.45f, 1.50f);
+  const float maxPitchStep =
+      m_kaTurnDegPerSec * 0.70f * dt * randomFloat(0.35f, 1.35f);
+  stepYaw = clampf(stepYaw, -maxYawStep, maxYawStep);
+  stepPitch = clampf(stepPitch, -maxPitchStep, maxPitchStep);
+  if (std::fabs(stepYaw) < 0.02f) stepYaw = randomFloat(-0.06f, 0.06f);
+  if (std::fabs(stepPitch) < 0.02f) stepPitch = randomFloat(-0.04f, 0.04f);
+  // Occasional overshoot, corrected on the next packet while still moving.
+  if (std::fabs(shortestDelta(m_kaPoseYaw, desiredYaw)) > 8.0f &&
+      randomFloat(0.0f, 1.0f) < 0.22f) {
+    stepYaw *= randomFloat(1.05f, 1.45f);
   }
+  m_kaPoseYaw = normalizeYaw(m_kaPoseYaw + stepYaw);
+  m_kaPosePitch =
+      clampf(m_kaPosePitch + stepPitch, -89.9f, 89.9f);
+
+  // Packet angle follows the continuous pose with only tiny jitter. If the
+  // current pose ray leaves the expanded hitbox, nudge it toward the target
+  // just enough to hit; the pose is updated so the next packet continues from
+  // there instead of oscillating back.
+  float targetYaw = normalizeYaw(m_kaPoseYaw + randomFloat(-noise, noise));
+  float targetPitch =
+      clampf(m_kaPosePitch + randomFloat(-noise * 0.7f, noise * 0.7f),
+             -89.9f, 89.9f);
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    if (kaRayAabb(eye, targetYaw, targetPitch, box, validationExpand) <
+        1.0e8f) {
+      break;
+    }
+    targetYaw = normalizeYaw(
+        targetYaw + shortestDelta(targetYaw, aimNow.yaw) * 0.40f);
+    targetPitch = clampf(
+        targetPitch + (aimNow.pitch - targetPitch) * 0.40f, -89.9f, 89.9f);
+  }
+  m_kaPoseYaw = targetYaw;
+  m_kaPosePitch = targetPitch;
 
   const float realYaw = rot[1];
 
   // Rewrite all rotation fields, but do not make body and head identical and
   // do not emit byte-for-byte the same interaction angle every packet: vanilla
   // clients have small head lag and hand/inaccuracy differences.
-  float headYaw = targetYaw;
+  if (!m_kaHeadInit) {
+    m_kaPoseHeadYaw = targetYaw;
+    m_kaHeadInit = true;
+  }
+  m_kaPoseHeadYaw = normalizeYaw(
+      m_kaPoseHeadYaw +
+      shortestDelta(m_kaPoseHeadYaw, targetYaw) * randomFloat(0.25f, 0.85f) +
+      randomFloat(-0.60f, 0.60f));
+  const float headLag = shortestDelta(m_kaPoseHeadYaw, targetYaw);
+  if (std::fabs(headLag) > 20.0f) {
+    m_kaPoseHeadYaw =
+        normalizeYaw(targetYaw + (headLag > 0.0f ? 20.0f : -20.0f));
+  }
+  float headYaw = m_kaPoseHeadYaw;
   float interactYaw = targetYaw;
   float interactPitch = targetPitch;
   if (settings.killauraAttackHumanize) {
-    headYaw = normalizeYaw(targetYaw + randomFloat(-3.5f, 3.5f) +
-                           (randomFloat(0.0f, 1.0f) < 0.10f
-                                ? randomFloat(-10.0f, 10.0f)
+    headYaw = normalizeYaw(headYaw + randomFloat(-1.2f, 1.2f) +
+                           (randomFloat(0.0f, 1.0f) < 0.08f
+                                ? randomFloat(-6.0f, 6.0f)
                                 : 0.0f));
     interactYaw = normalizeYaw(targetYaw + randomFloat(-2.0f, 2.0f));
     interactPitch = clampf(targetPitch + randomFloat(-2.0f, 2.0f),
@@ -2179,7 +2275,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   camera[1] = -std::sin(pitchRad);
   camera[2] = std::cos(yawRad) * cosPitch;
 
-  if (std::fabs(shortestDelta(targetYaw, realYaw)) > 2.0f) {
+  if (std::fabs(shortestDelta(targetYaw, realYaw)) > m_kaMoveRotateDeg) {
     const float d = (realYaw - targetYaw) * kDegToRad;
     const float c = std::cos(d);
     const float sn = std::sin(d);
@@ -2237,19 +2333,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
                        (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
   if (kaRayAabb(eye, targetYaw, targetPitch, box, expand) >= 1.0e8f) {
     return true;
-  }
-
-  // Small random reaction jitter (max ~2 ticks) so the hit is not always
-  // queued on the exact first falling packet, while still landing every jump.
-  if (settings.killauraAttackHumanize && settings.onlyCrit) {
-    if (!m_kaHoldScheduled) {
-      m_kaHoldScheduled = true;
-      if (randomFloat(0.0f, 1.0f) < 0.42f) {
-        m_kaAttackHoldUntil =
-            now + static_cast<int64_t>(randomFloat(20.0f, 120.0f));
-      }
-    }
-    if (now < m_kaAttackHoldUntil) return true;
   }
 
   // OnlyCrit guarantees one hit per jump. Randomisation stays in timing,
@@ -2325,16 +2408,6 @@ void AimAssist::processKillauraAttack() {
 
   const Settings settings = getSettings();
   if (!settings.killaura) return;
-
-  // Sometimes let the queued hit wait one more game tick: the attack does
-  // not always happen exactly one tick after the packet.
-  if (settings.killauraAttackHumanize && request.delayTicks == 0 &&
-      randomFloat(0.0f, 1.0f) < 0.30f) {
-    request.delayTicks = 1;
-    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
-    if (!m_kaAttackRequest.actor) m_kaAttackRequest = request;
-    return;
-  }
 
   const bool isPlayer = m_bridge.isPlayer(request.actor);
   const bool live = m_bridge.isActorLive(request.actor);
