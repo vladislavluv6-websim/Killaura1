@@ -375,6 +375,12 @@ private:
     int64_t madeAt = 0;
     int64_t duration = 0;
     float slack = 0.0f;
+    float lastX = 0.0f;
+    float lastZ = 0.0f;
+    float velX = 0.0f;
+    float velZ = 0.0f;
+    int64_t sampleAt = 0;
+    float leadSec = 0.0f;
   };
 
   AimAssist() = default;
@@ -601,6 +607,13 @@ private:
   int64_t m_kaCritWindowJitterMs = 140;
   int64_t m_kaJumpCooldownBaseMs = 350;
   int64_t m_kaJumpCooldownJitterMs = 160;
+  float m_kaMissChance = 4.0f;
+  int m_kaMissForceAfter = 25;
+  int m_kaHitsSinceMiss = 0;
+  bool m_kaMissRolled = false;
+  bool m_kaMissThisAttempt = false;
+  float m_kaFieldJitterScale = 1.0f;
+  float m_kaHoldChance = 0.42f;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;
   bool m_kaCritDoneInAir = false;

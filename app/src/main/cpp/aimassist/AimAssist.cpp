@@ -1538,6 +1538,14 @@ void AimAssist::kaReset() {
   m_kaCritWindowJitterMs = static_cast<int64_t>(randomFloat(90.0f, 175.0f));
   m_kaJumpCooldownBaseMs = static_cast<int64_t>(randomFloat(320.0f, 410.0f));
   m_kaJumpCooldownJitterMs = static_cast<int64_t>(randomFloat(90.0f, 230.0f));
+  m_kaMissChance = randomFloat(3.0f, 6.5f);
+  m_kaMissForceAfter = 18 + static_cast<int>(randomFloat(0.0f, 13.0f));
+  m_kaHitsSinceMiss = 0;
+  m_kaMissRolled = false;
+  m_kaMissThisAttempt = false;
+  m_kaFieldJitterScale = randomFloat(0.60f, 1.80f);
+  m_kaHoldChance = randomFloat(0.30f, 0.60f);
+  m_kaPattern = {};
   m_kaArmed = false;
   m_kaOffLead = -1;
   m_kaCritDoneInAir = false;
@@ -1749,7 +1757,23 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
   }
   const float cx = (box.min.x + box.max.x) * 0.5f;
   const float cz = (box.min.z + box.max.z) * 0.5f;
-  bool rebuild = m_kaPattern.actor != actor;
+  const bool actorChanged = m_kaPattern.actor != actor;
+  if (!actorChanged && m_kaPattern.sampleAt != 0 && now > m_kaPattern.sampleAt) {
+    const float sdt = clampf(
+        static_cast<float>(now - m_kaPattern.sampleAt) / 1000.0f, 0.01f,
+        0.20f);
+    const float ivx = (cx - m_kaPattern.lastX) / sdt;
+    const float ivz = (cz - m_kaPattern.lastZ) / sdt;
+    m_kaPattern.velX = m_kaPattern.velX * 0.65f + ivx * 0.35f;
+    m_kaPattern.velZ = m_kaPattern.velZ * 0.65f + ivz * 0.35f;
+  } else {
+    m_kaPattern.velX = 0.0f;
+    m_kaPattern.velZ = 0.0f;
+  }
+  m_kaPattern.lastX = cx;
+  m_kaPattern.lastZ = cz;
+  m_kaPattern.sampleAt = now;
+  bool rebuild = actorChanged;
   if (!rebuild) {
     const float dx = cx - m_kaPattern.anchorX;
     const float dz = cz - m_kaPattern.anchorZ;
@@ -1769,6 +1793,7 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
     m_kaPattern.madeAt = now;
     m_kaPattern.duration = static_cast<int64_t>(randomFloat(450.0f, 1900.0f));
     m_kaPattern.slack = randomFloat(0.12f, 0.42f);
+    m_kaPattern.leadSec = randomFloat(-0.05f, 0.10f);
   }
   float tremor = 0.0f;
   if (settings.killauraAttackHumanize) {
@@ -1790,6 +1815,8 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
                std::cos(ts * m_kaOrbitFreqY * kTau + m_kaOrbitPhaseY);
     point.z += m_kaOrbitRadius *
                std::cos(ts * m_kaOrbitFreqZ * kTau + m_kaOrbitPhaseZ);
+    point.x += clampf(m_kaPattern.velX * m_kaPattern.leadSec, -0.12f, 0.12f);
+    point.z += clampf(m_kaPattern.velZ * m_kaPattern.leadSec, -0.12f, 0.12f);
   }
   return point;
 }
@@ -2046,6 +2073,10 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
             0.0f, static_cast<float>(m_kaJumpCooldownJitterMs)));
   }
 
+  if (m_kaPending.actor != best) {
+    m_kaMissRolled = false;
+    m_kaMissThisAttempt = false;
+  }
   m_kaPending.actor = best;
   m_kaPending.aimPoint = aimPoint;
   m_kaPending.yaw = targetYaw;
@@ -2253,13 +2284,18 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   float interactYaw = targetYaw;
   float interactPitch = targetPitch;
   if (settings.killauraAttackHumanize) {
-    headYaw = normalizeYaw(headYaw + randomFloat(-1.2f, 1.2f) +
-                           (randomFloat(0.0f, 1.0f) < 0.08f
-                                ? randomFloat(-6.0f, 6.0f)
-                                : 0.0f));
-    interactYaw = normalizeYaw(targetYaw + randomFloat(-2.0f, 2.0f));
-    interactPitch = clampf(targetPitch + randomFloat(-2.0f, 2.0f),
-                           -89.9f, 89.9f);
+    headYaw = normalizeYaw(
+        headYaw + clampf(randomFloat(-1.2f, 1.2f) * m_kaFieldJitterScale,
+                         -2.5f, 2.5f) +
+        (randomFloat(0.0f, 1.0f) < 0.08f ? randomFloat(-6.0f, 6.0f)
+                                         : 0.0f));
+    interactYaw = normalizeYaw(
+        targetYaw + clampf(randomFloat(-2.0f, 2.0f) * m_kaFieldJitterScale,
+                           -2.8f, 2.8f));
+    interactPitch = clampf(
+        targetPitch + clampf(randomFloat(-2.0f, 2.0f) * m_kaFieldJitterScale,
+                             -2.8f, 2.8f),
+        -89.9f, 89.9f);
   }
 
   rot[0] = targetPitch;
@@ -2278,9 +2314,13 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   float camYaw = targetYaw;
   float camPitch = targetPitch;
   if (settings.killauraAttackHumanize) {
-    camYaw = normalizeYaw(targetYaw + randomFloat(-1.0f, 1.0f));
-    camPitch = clampf(targetPitch + randomFloat(-0.7f, 0.7f),
-                      -89.9f, 89.9f);
+    camYaw = normalizeYaw(
+        targetYaw + clampf(randomFloat(-1.0f, 1.0f) * m_kaFieldJitterScale,
+                           -1.8f, 1.8f));
+    camPitch = clampf(
+        targetPitch + clampf(randomFloat(-0.7f, 0.7f) * m_kaFieldJitterScale,
+                             -1.3f, 1.3f),
+        -89.9f, 89.9f);
   }
   const float yawRad = camYaw * kDegToRad;
   const float pitchRad = camPitch * kDegToRad;
@@ -2321,6 +2361,8 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaCritDoneInAir = false;
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
+    m_kaMissRolled = false;
+    m_kaMissThisAttempt = false;
     if (m_kaArmed) {
       m_kaArmed = false;
       m_kaOffLead = -1;
@@ -2338,6 +2380,57 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     if (now < m_kaNextCritAt) return true;
   } else {
     if (now < m_kaNextAtkAt) return true;
+  }
+
+  // Micro misses: occasionally send a swing that does not attack the actor.
+  // This breaks a 100% hit/swing ratio without pausing rotation or skipping
+  // the crit itself; the next attempt is a normal guaranteed hit.
+  bool attackPending = false;
+  {
+    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
+    attackPending = m_kaAttackRequest.actor != nullptr;
+  }
+  if (settings.onlyCrit && settings.killauraAttackHumanize &&
+      !attackPending) {
+    const float chance = clampf(
+        settings.killauraMissChance + m_kaMissChance, 0.0f, 30.0f);
+    if (!m_kaMissRolled) {
+      m_kaMissRolled = true;
+      const bool force = m_kaHitsSinceMiss >= m_kaMissForceAfter;
+      m_kaMissThisAttempt =
+          force || randomFloat(0.0f, 100.0f) < chance;
+    }
+    if (m_kaMissThisAttempt) {
+      // Send the miss slightly off-target, then let the normal continuous
+      // pose recover on the next packets. No hit transaction is queued.
+      const float missYawOff =
+          (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
+          randomFloat(2.5f, 6.5f);
+      const float missPitchOff =
+          (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
+          randomFloat(1.0f, 3.5f);
+      const float missYaw = normalizeYaw(targetYaw + missYawOff);
+      const float missPitch =
+          clampf(targetPitch + missPitchOff, -89.9f, 89.9f);
+      rot[0] = missPitch;
+      rot[1] = missYaw;
+      m_kaPoseYaw = missYaw;
+      m_kaPosePitch = missPitch;
+      auto *bits = reinterpret_cast<uint64_t *>(
+          static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
+      bits[39 >> 6] |= 1ULL << (39 & 63); // MISSED_SWING
+      m_kaMissRolled = false;
+      m_kaMissThisAttempt = false;
+      m_kaHitsSinceMiss = 0;
+      m_kaHoldScheduled = false;
+      m_kaAttackHoldUntil = 0;
+      m_kaNextCritAt = now + 420 +
+                       static_cast<int64_t>(randomFloat(0.0f, 300.0f));
+      aimbot::diagLog(kTag, "ka miss dist=%.2f chance=%.1f",
+                      static_cast<double>(distNow),
+                      static_cast<double>(chance));
+      return true;
+    }
   }
 
   // Never hit through blocks, regardless of the UI toggle.
@@ -2358,7 +2451,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   if (settings.killauraAttackHumanize && settings.onlyCrit) {
     if (!m_kaHoldScheduled) {
       m_kaHoldScheduled = true;
-      if (randomFloat(0.0f, 1.0f) < 0.42f) {
+      if (randomFloat(0.0f, 1.0f) < m_kaHoldChance) {
         m_kaAttackHoldUntil =
             now + static_cast<int64_t>(randomFloat(20.0f, 120.0f));
       }
@@ -2531,6 +2624,9 @@ void AimAssist::processKillauraAttack() {
 
   if (request.crit) {
     m_kaLastCritAt = now;
+    m_kaMissRolled = false;
+    m_kaMissThisAttempt = false;
+    ++m_kaHitsSinceMiss;
     m_kaNextCritAt =
         now + m_kaCritWindowBaseMs +
         static_cast<int64_t>(randomFloat(
