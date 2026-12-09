@@ -1538,8 +1538,8 @@ void AimAssist::kaReset() {
   m_kaMoveRotateDeg = randomFloat(1.2f, 3.5f);
   m_kaCritWindowBaseMs = static_cast<int64_t>(randomFloat(465.0f, 520.0f));
   m_kaCritWindowJitterMs = static_cast<int64_t>(randomFloat(90.0f, 175.0f));
-  m_kaJumpCooldownBaseMs = static_cast<int64_t>(randomFloat(320.0f, 410.0f));
-  m_kaJumpCooldownJitterMs = static_cast<int64_t>(randomFloat(90.0f, 230.0f));
+  m_kaJumpCooldownBaseMs = static_cast<int64_t>(randomFloat(260.0f, 340.0f));
+  m_kaJumpCooldownJitterMs = static_cast<int64_t>(randomFloat(60.0f, 140.0f));
   m_kaMissChance = randomFloat(1.5f, 3.5f);
   m_kaMissForceAfter = 35 + static_cast<int>(randomFloat(0.0f, 26.0f));
   m_kaHitsSinceMiss = 0;
@@ -1928,40 +1928,41 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   if (!player) return;
   const int64_t now = nowMs();
 
-  // movement_tick + input_tick at the game's 20 Hz cadence.
-  if (m_kaLastCritSampleMs != 0 &&
-      now - m_kaLastCritSampleMs < 45) {
-    return;
-  }
-  // kaUpdateCritState integrates fall distance from the previous sample, so
-  // the timestamp is advanced there, not here.
+  // Keep target selection and pose updates at render cadence. Only the crit
+  // state sampling is tied to the game's 20 Hz movement cadence; the old
+  // early return here delayed target acquisition and made fast turns feel
+  // like the aim was stuck on the previous target.
+  const bool critDue =
+      m_kaLastCritSampleMs == 0 || now - m_kaLastCritSampleMs >= 45;
   m_kaLastTickMs = now;
 
-  if (settings.killauraAttackHumanize) {
-    m_kaBiasYaw = clampf(
-        m_kaBiasYaw * 0.82f + randomFloat(-0.70f, 0.70f), -4.0f, 4.0f);
-    m_kaBiasPitch = clampf(
-        m_kaBiasPitch * 0.82f + randomFloat(-0.45f, 0.45f), -2.5f, 2.5f);
-    // Rare visible correction/flick, like a hand readjusting.
-    if (randomFloat(0.0f, 1.0f) < 0.05f) {
+  if (critDue) {
+    if (settings.killauraAttackHumanize) {
       m_kaBiasYaw = clampf(
-          m_kaBiasYaw + randomFloat(-5.0f, 5.0f), -7.0f, 7.0f);
+          m_kaBiasYaw * 0.82f + randomFloat(-0.70f, 0.70f), -4.0f, 4.0f);
       m_kaBiasPitch = clampf(
-          m_kaBiasPitch + randomFloat(-3.0f, 3.0f), -4.5f, 4.5f);
+          m_kaBiasPitch * 0.82f + randomFloat(-0.45f, 0.45f), -2.5f, 2.5f);
+      // Rare visible correction/flick, like a hand readjusting.
+      if (randomFloat(0.0f, 1.0f) < 0.05f) {
+        m_kaBiasYaw = clampf(
+            m_kaBiasYaw + randomFloat(-5.0f, 5.0f), -7.0f, 7.0f);
+        m_kaBiasPitch = clampf(
+            m_kaBiasPitch + randomFloat(-3.0f, 3.0f), -4.5f, 4.5f);
+      }
+    } else {
+      m_kaBiasYaw = 0.0f;
+      m_kaBiasPitch = 0.0f;
     }
-  } else {
-    m_kaBiasYaw = 0.0f;
-    m_kaBiasPitch = 0.0f;
-  }
 
-  const float gj = settings.killauraAttackHumanize
-                       ? settings.killauraCritGateJitter
-                       : 0.0f;
-  m_kaCritFallGate = clampf(
-      settings.killauraCritFallGate + randomFloat(-gj, gj),
-      -0.5f, -0.005f);
-  m_kaCritMinFall = settings.killauraCritMinFall;
-  kaUpdateCritState(player, settings, now);
+    const float gj = settings.killauraAttackHumanize
+                         ? settings.killauraCritGateJitter
+                         : 0.0f;
+    m_kaCritFallGate = clampf(
+        settings.killauraCritFallGate + randomFloat(-gj, gj),
+        -0.5f, -0.005f);
+    m_kaCritMinFall = settings.killauraCritMinFall;
+    kaUpdateCritState(player, settings, now);
+  }
 
   if (m_kaArmed) {
     ++m_kaOffLead;
@@ -2028,15 +2029,35 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     }
   }
 
+  const float halfFov = settings.killauraConeDeg * 0.5f;
+  const auto boxCenterYaw = [&](const Aabb &box) {
+    const float cx = (box.min.x + box.max.x) * 0.5f;
+    const float cz = (box.min.z + box.max.z) * 0.5f;
+    return normalizeYaw(std::atan2(-(cx - eye.x), cz - eye.z) * kRadToDeg);
+  };
+
   void *best = nullptr;
   float bestDist = 1.0e9f;
   Aabb bestBox{};
+  float lockedAngle = 1.0e9f;
   if (lockedValid) {
     best = m_kaLockedTarget;
     bestDist = kaReach(eye, lockedBox);
     bestBox = lockedBox;
-  } else {
-    const float halfFov = settings.killauraConeDeg * 0.5f;
+    lockedAngle =
+        std::fabs(shortestDelta(curYaw, boxCenterYaw(lockedBox)));
+  }
+
+  // If the locked target is far off the crosshair after a fast flick, look
+  // for a target that is actually in front of the player and switch to it.
+  // While the lock is on-screen, keep it to avoid target ping-pong.
+  const bool scanForSwitch =
+      !lockedValid || lockedAngle > std::max(55.0f, halfFov + 18.0f);
+  if (scanForSwitch) {
+    void *alt = nullptr;
+    float altDist = 1.0e9f;
+    float altAngle = 1.0e9f;
+    Aabb altBox{};
     for (void *actor : m_actors) {
       if (!actor || actor == player) continue;
       if (!m_bridge.isPlayer(actor)) continue;
@@ -2046,19 +2067,24 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
       if (!m_bridge.getActorBounds(actor, box)) continue;
       const float d = kaReach(eye, box);
       if (d > settings.killauraTargetRange) continue;
-      const float cx = (box.min.x + box.max.x) * 0.5f;
-      const float cz = (box.min.z + box.max.z) * 0.5f;
-      const float centerYaw =
-          normalizeYaw(std::atan2(-(cx - eye.x), cz - eye.z) * kRadToDeg);
-      if (std::fabs(shortestDelta(curYaw, centerYaw)) > halfFov) continue;
-      if (d < bestDist) {
-        bestDist = d;
-        best = actor;
-        bestBox = box;
+      const float angle =
+          std::fabs(shortestDelta(curYaw, boxCenterYaw(box)));
+      if (angle > halfFov) continue;
+      if (d < altDist) {
+        altDist = d;
+        alt = actor;
+        altAngle = angle;
+        altBox = box;
       }
     }
-    if (best) m_kaLockedTarget = best;
+    if (alt && (!lockedValid || altAngle + 8.0f < lockedAngle)) {
+      best = alt;
+      bestDist = altDist;
+      bestBox = altBox;
+      m_kaLockedTarget = alt;
+    }
   }
+  if (best) m_kaLockedTarget = best;
 
   if (!best) {
     if (m_kaPending.valid && m_kaPending.actor) {
@@ -2235,28 +2261,49 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       clampf(aimNow.pitch + biasPitch + offsetPitch + wanderPitch, -89.9f,
              89.9f);
 
-  float stepYaw = shortestDelta(m_kaPoseYaw, desiredYaw) *
-                      randomFloat(0.30f, 0.90f) +
-                  randomFloat(-0.30f, 0.30f);
-  float stepPitch = (desiredPitch - m_kaPosePitch) *
-                        randomFloat(0.25f, 0.85f) +
-                    randomFloat(-0.20f, 0.20f);
-  const float maxYawStep =
+  const float errYawNow = std::fabs(shortestDelta(m_kaPoseYaw, desiredYaw));
+  const float errPitchNow = std::fabs(desiredPitch - m_kaPosePitch);
+  const bool catchingUp = errYawNow > 14.0f || errPitchNow > 10.0f;
+
+  // When the target changes or the player flicks, close most of the gap in
+  // the next packet instead of doing the slow tracking interpolation. Normal
+  // tracking keeps the old smooth gains.
+  const float yawGain = catchingUp ? randomFloat(0.72f, 0.96f)
+                                   : randomFloat(0.30f, 0.90f);
+  const float pitchGain = catchingUp ? randomFloat(0.68f, 0.94f)
+                                     : randomFloat(0.25f, 0.85f);
+  const float jitter = catchingUp ? 0.12f : 0.30f;
+  float stepYaw =
+      shortestDelta(m_kaPoseYaw, desiredYaw) * yawGain +
+      randomFloat(-jitter, jitter);
+  float stepPitch = (desiredPitch - m_kaPosePitch) * pitchGain +
+                    randomFloat(-jitter * 0.7f, jitter * 0.7f);
+  float maxYawStep =
       m_kaTurnDegPerSec * dt * randomFloat(0.45f, 1.50f);
-  const float maxPitchStep =
+  float maxPitchStep =
       m_kaTurnDegPerSec * 0.70f * dt * randomFloat(0.35f, 1.35f);
+  if (catchingUp) {
+    maxYawStep *= randomFloat(1.30f, 2.00f);
+    maxPitchStep *= randomFloat(1.20f, 1.80f);
+  }
+  maxYawStep = std::min(maxYawStep, 92.0f);
+  maxPitchStep = std::min(maxPitchStep, 65.0f);
   stepYaw = clampf(stepYaw, -maxYawStep, maxYawStep);
   stepPitch = clampf(stepPitch, -maxPitchStep, maxPitchStep);
-  if (std::fabs(stepYaw) < 0.02f) stepYaw = randomFloat(-0.06f, 0.06f);
-  if (std::fabs(stepPitch) < 0.02f) stepPitch = randomFloat(-0.04f, 0.04f);
+  if (!catchingUp && std::fabs(stepYaw) < 0.02f) {
+    stepYaw = randomFloat(-0.06f, 0.06f);
+  }
+  if (!catchingUp && std::fabs(stepPitch) < 0.02f) {
+    stepPitch = randomFloat(-0.04f, 0.04f);
+  }
   // Occasional overshoot, corrected on the next packet while still moving.
-  if (std::fabs(shortestDelta(m_kaPoseYaw, desiredYaw)) > 8.0f &&
+  if (!catchingUp && errYawNow > 8.0f &&
       randomFloat(0.0f, 1.0f) < 0.22f) {
     stepYaw *= randomFloat(1.05f, 1.45f);
   }
   // Near-still packets: the hand almost stops for one packet but still moves a
-  // little, so it is not a hard freeze.
-  if (human && randomFloat(0.0f, 1.0f) < 0.08f) {
+  // little, so it is not a hard freeze. Never do this while re-acquiring.
+  if (human && !catchingUp && randomFloat(0.0f, 1.0f) < 0.08f) {
     stepYaw *= randomFloat(0.02f, 0.20f);
     stepPitch *= randomFloat(0.02f, 0.20f);
   }
