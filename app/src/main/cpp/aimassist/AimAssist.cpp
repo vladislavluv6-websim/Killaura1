@@ -1534,6 +1534,10 @@ void AimAssist::kaReset() {
   m_kaOrbitFreqZ = randomFloat(0.22f, 0.85f);
   m_kaOrbitRadius = randomFloat(0.018f, 0.060f);
   m_kaMoveRotateDeg = randomFloat(1.2f, 3.5f);
+  m_kaCritWindowBaseMs = static_cast<int64_t>(randomFloat(465.0f, 520.0f));
+  m_kaCritWindowJitterMs = static_cast<int64_t>(randomFloat(90.0f, 175.0f));
+  m_kaJumpCooldownBaseMs = static_cast<int64_t>(randomFloat(320.0f, 410.0f));
+  m_kaJumpCooldownJitterMs = static_cast<int64_t>(randomFloat(90.0f, 230.0f));
   m_kaArmed = false;
   m_kaOffLead = -1;
   m_kaCritDoneInAir = false;
@@ -2037,7 +2041,9 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
       now >= m_kaJumpCooldownUntil && m_kaJumpPulseTicks == 0) {
     m_kaJumpPulseTicks = 1;
     m_kaJumpCooldownUntil =
-        now + 350 + static_cast<int64_t>(randomFloat(0.0f, 160.0f));
+        now + m_kaJumpCooldownBaseMs +
+        static_cast<int64_t>(randomFloat(
+            0.0f, static_cast<float>(m_kaJumpCooldownJitterMs)));
   }
 
   m_kaPending.actor = best;
@@ -2189,6 +2195,12 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       randomFloat(0.0f, 1.0f) < 0.22f) {
     stepYaw *= randomFloat(1.05f, 1.45f);
   }
+  // Near-still packets: the hand almost stops for one packet but still moves a
+  // little, so it is not a hard freeze.
+  if (human && randomFloat(0.0f, 1.0f) < 0.08f) {
+    stepYaw *= randomFloat(0.02f, 0.20f);
+    stepPitch *= randomFloat(0.02f, 0.20f);
+  }
   m_kaPoseYaw = normalizeYaw(m_kaPoseYaw + stepYaw);
   m_kaPosePitch =
       clampf(m_kaPosePitch + stepPitch, -89.9f, 89.9f);
@@ -2223,10 +2235,15 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaPoseHeadYaw = targetYaw;
     m_kaHeadInit = true;
   }
-  m_kaPoseHeadYaw = normalizeYaw(
-      m_kaPoseHeadYaw +
-      shortestDelta(m_kaPoseHeadYaw, targetYaw) * randomFloat(0.25f, 0.85f) +
-      randomFloat(-0.60f, 0.60f));
+  const float headDelta = shortestDelta(m_kaPoseHeadYaw, targetYaw);
+  float headFollow = headDelta * randomFloat(0.25f, 0.85f);
+  if (randomFloat(0.0f, 1.0f) < 0.18f) {
+    headFollow += (headDelta >= 0.0f ? 1.0f : -1.0f) *
+                  randomFloat(0.30f, 2.50f);
+  }
+  m_kaPoseHeadYaw =
+      normalizeYaw(m_kaPoseHeadYaw + headFollow +
+                   randomFloat(-0.60f, 0.60f));
   const float headLag = shortestDelta(m_kaPoseHeadYaw, targetYaw);
   if (std::fabs(headLag) > 20.0f) {
     m_kaPoseHeadYaw =
@@ -2335,6 +2352,20 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     return true;
   }
 
+  // Reaction hold before queueing the hit (20-120 ms). Rotation keeps being
+  // rewritten every packet during this window; only the hit is scheduled
+  // slightly later, so this is not a rotation pause.
+  if (settings.killauraAttackHumanize && settings.onlyCrit) {
+    if (!m_kaHoldScheduled) {
+      m_kaHoldScheduled = true;
+      if (randomFloat(0.0f, 1.0f) < 0.42f) {
+        m_kaAttackHoldUntil =
+            now + static_cast<int64_t>(randomFloat(20.0f, 120.0f));
+      }
+    }
+    if (now < m_kaAttackHoldUntil) return true;
+  }
+
   // OnlyCrit guarantees one hit per jump. Randomisation stays in timing,
   // rotation and aim jitter, not in deliberately dropping the hit.
   if (!settings.onlyCrit) {
@@ -2376,6 +2407,15 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaAttackRequest.pitch = targetPitch;
     m_kaAttackRequest.atMs = now;
     m_kaAttackRequest.crit = settings.onlyCrit;
+    m_kaAttackRequest.delayTicks = 0;
+    if (settings.killauraAttackHumanize && settings.onlyCrit) {
+      const float r = randomFloat(0.0f, 1.0f);
+      if (r < 0.08f) {
+        m_kaAttackRequest.delayTicks = 2;
+      } else if (r < 0.30f) {
+        m_kaAttackRequest.delayTicks = 1;
+      }
+    }
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
     m_kaAimOffsetUntil = 0;
@@ -2409,6 +2449,14 @@ void AimAssist::processKillauraAttack() {
   const Settings settings = getSettings();
   if (!settings.killaura) return;
 
+  if (settings.killauraAttackHumanize && request.delayTicks > 0) {
+    --request.delayTicks;
+    request.atMs = now;
+    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
+    if (!m_kaAttackRequest.actor) m_kaAttackRequest = request;
+    return;
+  }
+
   const bool isPlayer = m_bridge.isPlayer(request.actor);
   const bool live = m_bridge.isActorLive(request.actor);
   const float health = gameecs::readHealth(request.actor);
@@ -2441,7 +2489,7 @@ void AimAssist::processKillauraAttack() {
     eye = {pos.x, pos.y + 1.62f, pos.z};
   }
   const float hitDistance = kaReach(eye, box);
-  if (hitDistance > settings.killauraDistance + 0.01f) {
+  if (hitDistance > settings.killauraDistance) {
     m_kaNextAtkAt = 0;
     return;
   }
@@ -2483,8 +2531,10 @@ void AimAssist::processKillauraAttack() {
 
   if (request.crit) {
     m_kaLastCritAt = now;
-    m_kaNextCritAt = now + 480 +
-                     static_cast<int64_t>(randomFloat(0.0f, 140.0f));
+    m_kaNextCritAt =
+        now + m_kaCritWindowBaseMs +
+        static_cast<int64_t>(randomFloat(
+            0.0f, static_cast<float>(m_kaCritWindowJitterMs)));
     m_kaArmed = false;
     m_kaOffLead = -1;
     m_kaCritDoneInAir = true;

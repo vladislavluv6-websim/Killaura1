@@ -597,6 +597,10 @@ private:
   float m_kaOrbitFreqZ = 0.5f;
   float m_kaOrbitRadius = 0.04f;
   float m_kaMoveRotateDeg = 2.0f;
+  int64_t m_kaCritWindowBaseMs = 480;
+  int64_t m_kaCritWindowJitterMs = 140;
+  int64_t m_kaJumpCooldownBaseMs = 350;
+  int64_t m_kaJumpCooldownJitterMs = 160;
   bool m_kaArmed = false;
   int m_kaOffLead = -1;
   bool m_kaCritDoneInAir = false;
