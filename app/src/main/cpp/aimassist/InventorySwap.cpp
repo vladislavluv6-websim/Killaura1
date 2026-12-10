@@ -668,13 +668,11 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
     return abortHidden();
   }
 
-  void *actionAB = nullptr;
-  void *actionBA = nullptr;
+  void *action = nullptr;
   const auto makeSwap =
       reinterpret_cast<MakeSwapActionFn>(base + kMakeSwapAction);
-  makeSwap(&actionAB, &src, &dst);
-  makeSwap(&actionBA, &dst, &src);
-  if (!actionAB || !actionBA) {
+  makeSwap(&action, &src, &dst);
+  if (!action) {
     diagLog(kTag, "server path: action allocation failed");
     return abortHidden();
   }
@@ -694,17 +692,10 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
           reinterpret_cast<void *>(requestData), src.container, src.slot,
           dst.container, dst.slot, sourceId, destId);
   reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
-                                                                 &actionAB);
-  if (actionAB) {
-    diagLog(kTag, "server path: first action rejected type=%u",
-            static_cast<unsigned>(reinterpret_cast<uint8_t *>(actionAB)[0x58]));
-    return abortHidden();
-  }
-  reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
-                                                                 &actionBA);
-  if (actionBA) {
-    diagLog(kTag, "server path: second action rejected type=%u",
-            static_cast<unsigned>(reinterpret_cast<uint8_t *>(actionBA)[0x58]));
+                                                                 &action);
+  if (action) {
+    diagLog(kTag, "server path: swap action rejected type=%u",
+            static_cast<unsigned>(reinterpret_cast<uint8_t *>(action)[0x58]));
     return abortHidden();
   }
   diagLog(kTag, "server path: add done");
