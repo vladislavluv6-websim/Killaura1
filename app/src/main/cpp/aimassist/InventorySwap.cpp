@@ -127,7 +127,9 @@ void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable);
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack);
 void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
-  container = slot < 9 ? kContainerHotbar : kContainerInventory;
+  // BDS/1.26 uses CombinedHotbarAndInventory for the whole 0..35 player
+  // inventory, exactly like the vanilla container UI path.
+  container = 12;
   requestSlot = static_cast<uint8_t>(slot);
 }
 bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
@@ -400,14 +402,15 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   diagLog(kTag, "server path: ids src tag=%d id=%d dst tag=%d id=%d empty=%d",
           sourceTag, sourceId, destTag, destId,
           destStack ? (isEmptyStack(destStack) ? 1 : 0) : -1);
-  // tag 1 is the server stack id variant, tag 2 is a client request id. Only
-  // the former is valid as the authoritative slot id for a fresh request.
-  if (sourceTag != 1 || sourceId <= 0) {
+  // tag 0 is the authoritative server stack id (value > 0 for non-empty
+  // stacks). tag 1/2 are client-side predicted ids and must never be sent.
+  if (sourceTag != 0 || sourceId <= 0) {
     diagLog(kTag, "server path: source is not server-authoritative (tag=%d id=%d)",
             sourceTag, sourceId);
     return false;
   }
-  if (destStack && !isEmptyStack(destStack) && destTag != 1) {
+  if (destStack && !isEmptyStack(destStack) &&
+      (destTag != 0 || destId <= 0)) {
     diagLog(kTag, "server path: destination is not server-authoritative (tag=%d id=%d)",
             destTag, destId);
     return false;
@@ -421,10 +424,13 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
     return false;
   }
 
-  void *action = nullptr;
-  reinterpret_cast<MakeSwapActionFn>(base + kMakeSwapAction)(&action, &src,
-                                                             &dst);
-  if (!action) {
+  void *actionAB = nullptr;
+  void *actionBA = nullptr;
+  const auto makeSwap =
+      reinterpret_cast<MakeSwapActionFn>(base + kMakeSwapAction);
+  makeSwap(&actionAB, &src, &dst);
+  makeSwap(&actionBA, &dst, &src);
+  if (!actionAB || !actionBA) {
     diagLog(kTag, "server path: action allocation failed");
     return false;
   }
@@ -438,16 +444,23 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
     return false;
   }
   diagLog(kTag,
-          "server path: builder=%p net=%p data=%p action=%p src=%u/%u "
-          "dst=%u/%u",
+          "server path: builder=%p net=%p data=%p src=%u/%u dst=%u/%u "
+          "srcId=%d dstId=%d",
           builder, reinterpret_cast<void *>(netManager),
-          reinterpret_cast<void *>(requestData), action, src.container, src.slot,
-          dst.container, dst.slot);
+          reinterpret_cast<void *>(requestData), src.container, src.slot,
+          dst.container, dst.slot, sourceId, destId);
   reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
-                                                                 &action);
-  if (action) {
-    diagLog(kTag, "server path: action rejected type=%u",
-            static_cast<unsigned>(reinterpret_cast<uint8_t *>(action)[8]));
+                                                                 &actionAB);
+  if (actionAB) {
+    diagLog(kTag, "server path: first action rejected type=%u",
+            static_cast<unsigned>(reinterpret_cast<uint8_t *>(actionAB)[0x58]));
+    return false;
+  }
+  reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
+                                                                 &actionBA);
+  if (actionBA) {
+    diagLog(kTag, "server path: second action rejected type=%u",
+            static_cast<unsigned>(reinterpret_cast<uint8_t *>(actionBA)[0x58]));
     return false;
   }
   diagLog(kTag, "server path: add done");
@@ -542,14 +555,15 @@ int sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
   void *source = itemAt(inventory, sourceSlot);
   void *offhand = const_cast<void *>(offhandItem(player));
   if (!source || !offhand) return 0;
-  if (legacySwapStacks(player, sourceSlot, source, offhand, true)) return 2;
   uint8_t container = 0;
   uint8_t requestSlot = 0;
   inventoryRequestSlot(sourceSlot, container, requestSlot);
-  return sendModernSwapSlots(player, container, requestSlot, source,
-                             kContainerOffhand, kOffhandRequestSlot, offhand)
-             ? 1
-             : 0;
+  if (sendModernSwapSlots(player, container, requestSlot, source,
+                          kContainerOffhand, kOffhandRequestSlot, offhand)) {
+    return 1;
+  }
+  if (legacySwapStacks(player, sourceSlot, source, offhand, true)) return 2;
+  return 0;
 }
 
 int sendRestoreRequest(void *player, int originalSlot, int offhandSlot) {
@@ -558,18 +572,18 @@ int sendRestoreRequest(void *player, int originalSlot, int offhandSlot) {
   void *inventory = playerInventory(player);
   void *offhand = const_cast<void *>(offhandItem(player));
   if (!offhand) return 0;
-  if (legacySwapStacks(player, originalSlot, offhand,
-                       itemAt(inventory, originalSlot), false)) {
-    return 2;
-  }
   void *destination = itemAt(inventory, originalSlot);
   uint8_t container = 0;
   uint8_t requestSlot = 0;
   inventoryRequestSlot(originalSlot, container, requestSlot);
-  return sendModernSwapSlots(player, kContainerOffhand, kOffhandRequestSlot,
-                             offhand, container, requestSlot, destination)
-             ? 1
-             : 0;
+  if (sendModernSwapSlots(player, kContainerOffhand, kOffhandRequestSlot,
+                          offhand, container, requestSlot, destination)) {
+    return 1;
+  }
+  if (legacySwapStacks(player, originalSlot, offhand, destination, false)) {
+    return 2;
+  }
+  return 0;
 }
 
 bool rawSwapStacks(void *a, void *b) {
