@@ -416,9 +416,29 @@ bool sendSwapRequestSlots(void *player, uint8_t sourceContainer,
     return false;
   }
   diagLog(kTag, "server path: add done");
+  uint8_t gate = 0;
+  uint8_t started = 0;
+  uintptr_t queueBefore = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x8, gate);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x58, started);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueBefore);
+  diagLog(kTag, "server path: gate=%u started=%u queue=%p", gate, started,
+          reinterpret_cast<void *>(queueBefore));
+  if (gate == 0) {
+    const uint8_t enabled = 1;
+    aimbot::mem::write(reinterpret_cast<uintptr_t>(builder) + 0x8, enabled);
+    diagLog(kTag, "server path: gate forced 0 -> 1");
+  }
   reinterpret_cast<RequestLifecycleFn>(base + kTakeRequest)(builder);
-  diagLog(kTag, "server path: take done");
+  uintptr_t queueAfterTake = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueAfterTake);
+  diagLog(kTag, "server path: take done queue=%p",
+          reinterpret_cast<void *>(queueAfterTake));
   reinterpret_cast<RequestLifecycleFn>(base + kFlushRequests)(builder);
+  uintptr_t queueAfterFlush = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueAfterFlush);
+  diagLog(kTag, "server path: flush done queue=%p",
+          reinterpret_cast<void *>(queueAfterFlush));
   diagLog(kTag, "server swap request slot=%d offhand=%d netId=%u",
           static_cast<int>(sourceSlot), static_cast<int>(destSlot), sourceNetId);
   return true;
