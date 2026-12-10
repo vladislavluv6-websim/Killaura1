@@ -46,7 +46,6 @@ constexpr uint8_t kOffhandRequestSlot = 1;
 // stamp the two actions when it owns the ItemStacks; reusing its own setters
 // avoids guessing the transaction ABI.
 constexpr size_t kPlayerSetItemVtableIndex = 72;
-constexpr size_t kPlayerSendInventoryVtableIndex = 227;
 constexpr uintptr_t kItemStackCopyCtor = 0x1076F8F8;
 
 struct ItemStackNetIdVariant {
@@ -77,7 +76,6 @@ const char *const kTag = "AutoSwap";
 using ActorOffhandFn = void (*)(void *, const void *);
 using ContainerSetItemFn = void (*)(void *, int, const void *);
 using SetPlayerItemFn = void (*)(void *, int, const void *);
-using SendInventoryTransactionFn = void (*)(void *);
 using ItemStackCopyFn = void (*)(void *, const void *);
 
 enum class Pending : int { None = 0, On = 1, Off = 2 };
@@ -510,24 +508,17 @@ bool legacySwapStacks(void *player, int inventorySlot,
   copy(inventoryCopy, inventoryStack);
   copy(offhandCopy, offhandStack);
 
-  diagLog(kTag,
-          "legacy path: setItem slot=%d set=%p offhand set=%p send=%p",
+  diagLog(kTag, "legacy path: setItem slot=%d set=%p offhand set=%p",
           inventorySlot, reinterpret_cast<void *>(setItem),
-          reinterpret_cast<void *>(setOffhand),
-          reinterpret_cast<void *>(
-              virtualFunction(player, kPlayerSendInventoryVtableIndex)));
+          reinterpret_cast<void *>(setOffhand));
   reinterpret_cast<SetPlayerItemFn>(setItem)(player, inventorySlot,
                                              offhandCopy);
   reinterpret_cast<ActorOffhandFn>(setOffhand)(player, inventoryCopy);
-
-  const uintptr_t send =
-      virtualFunction(player, kPlayerSendInventoryVtableIndex);
-  if (send) {
-    reinterpret_cast<SendInventoryTransactionFn>(send)(player);
-    diagLog(kTag, "legacy path: sendInventoryTransaction called");
-  } else {
-    diagLog(kTag, "legacy path: sendInventoryTransaction missing");
-  }
+  // Do not call Player::sendInventoryTransaction() here. On 1.26.60 it builds
+  // a fresh transaction through 0x108249b4 and throws std::bad_array_new_length
+  // (SIGABRT). The setters already queue real InventoryActions on player+0x9d8;
+  // the normal player tick flushes that manager.
+  diagLog(kTag, "legacy path: actions queued");
 
   // Verify the game's own setter actually applied the change. If it silently
   // no-op'd (e.g. player is in a state where inventory writes are blocked),
