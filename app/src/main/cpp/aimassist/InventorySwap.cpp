@@ -35,11 +35,19 @@ constexpr uintptr_t kAddRequestAction = 0x1008FA6C;
 constexpr uintptr_t kTakeRequest = 0x1008E948;
 constexpr uintptr_t kFlushRequests = 0x1008F834;
 constexpr uintptr_t kItemStackNetId = 0x80;
+constexpr uintptr_t kItemStackNetIdValue = 0x88;
 constexpr uintptr_t kItemStackNetIdTag = 0x90;
 constexpr uint8_t kContainerHotbar = 28;
 constexpr uint8_t kContainerInventory = 29;
 constexpr uint8_t kContainerOffhand = 34;
 constexpr uint8_t kOffhandRequestSlot = 1;
+
+// Legacy InventoryTransaction path. The game already knows how to build and
+// stamp the two actions when it owns the ItemStacks; reusing its own setters
+// avoids guessing the transaction ABI.
+constexpr size_t kPlayerSetItemVtableIndex = 72;
+constexpr size_t kPlayerSendInventoryVtableIndex = 227;
+constexpr uintptr_t kItemStackCopyCtor = 0x1076F8F8;
 
 struct ItemStackNetIdVariant {
   uint8_t bytes[0x18];
@@ -68,6 +76,9 @@ const char *const kTag = "AutoSwap";
 
 using ActorOffhandFn = void (*)(void *, const void *);
 using ContainerSetItemFn = void (*)(void *, int, const void *);
+using SetPlayerItemFn = void (*)(void *, int, const void *);
+using SendInventoryTransactionFn = void (*)(void *);
+using ItemStackCopyFn = void (*)(void *, const void *);
 
 enum class Pending : int { None = 0, On = 1, Off = 2 };
 std::atomic<int> g_action{static_cast<int>(Pending::None)};
@@ -121,12 +132,17 @@ void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
   container = slot < 9 ? kContainerHotbar : kContainerInventory;
   requestSlot = static_cast<uint8_t>(slot);
 }
-bool sendSwapRequestSlots(void *player, uint8_t sourceContainer,
-                          uint8_t sourceSlot, const void *sourceStack,
-                          uint8_t destContainer, uint8_t destSlot,
-                          const void *destStack);
-bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot);
-bool sendRestoreRequest(void *player, int originalSlot, int offhandSlot);
+bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
+                         uint8_t sourceSlot, const void *sourceStack,
+                         uint8_t destContainer, uint8_t destSlot,
+                         const void *destStack);
+bool legacySwapStacks(void *player, int inventorySlot,
+                      const void *inventoryStack, const void *offhandStack,
+                      bool expectOffhandTotem);
+// 0 = not sent, 1 = modern request sent (local stack unchanged),
+// 2 = legacy setters applied locally and sent.
+int sendSwapRequest(void *player, int sourceSlot, int offhandSlot);
+int sendRestoreRequest(void *player, int originalSlot, int offhandSlot);
 
 bool isEmptyStack(const void *stack) {
   if (!stack) return true;
@@ -331,12 +347,15 @@ bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot
   std::memset(&out, 0, sizeof(out));
   out.container = container;
   out.slot = slot;
-  if (!stack) return true;
+  // Empty slots must carry an empty net-id variant. Copying +0x80 from an
+  // empty ItemStack can preserve a stale server/request id and makes the
+  // server reject the whole request.
+  if (!stack || isEmptyStack(stack)) return true;
   return aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
                            out.netId.bytes, sizeof(out.netId.bytes));
 }
 
-bool sendSwapRequestSlots(void *player, uint8_t sourceContainer,
+bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
                           uint8_t sourceSlot, const void *sourceStack,
                           uint8_t destContainer, uint8_t destSlot,
                           const void *destStack) {
@@ -366,15 +385,33 @@ bool sendSwapRequestSlots(void *player, uint8_t sourceContainer,
     return false;
   }
 
-  uint32_t sourceNetId = 0;
   int32_t sourceTag = -1;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(sourceStack) + kItemStackNetId,
-                    sourceNetId);
+  int32_t sourceId = 0;
+  int32_t destTag = -1;
+  int32_t destId = 0;
   aimbot::mem::read(reinterpret_cast<uintptr_t>(sourceStack) + kItemStackNetIdTag,
                     sourceTag);
-  if (sourceTag < 0 || (sourceTag == 0 && sourceNetId == 0)) {
-    diagLog(kTag, "server path: source has no server net id (tag=%d id=%u)",
-            sourceTag, sourceNetId);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(sourceStack) + kItemStackNetIdValue,
+                    sourceId);
+  if (destStack) {
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(destStack) + kItemStackNetIdTag,
+                      destTag);
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(destStack) + kItemStackNetIdValue,
+                      destId);
+  }
+  diagLog(kTag, "server path: ids src tag=%d id=%d dst tag=%d id=%d empty=%d",
+          sourceTag, sourceId, destTag, destId,
+          destStack ? (isEmptyStack(destStack) ? 1 : 0) : -1);
+  // tag 1 is the server stack id variant, tag 2 is a client request id. Only
+  // the former is valid as the authoritative slot id for a fresh request.
+  if (sourceTag != 1 || sourceId <= 0) {
+    diagLog(kTag, "server path: source is not server-authoritative (tag=%d id=%d)",
+            sourceTag, sourceId);
+    return false;
+  }
+  if (destStack && !isEmptyStack(destStack) && destTag != 1) {
+    diagLog(kTag, "server path: destination is not server-authoritative (tag=%d id=%d)",
+            destTag, destId);
     return false;
   }
 
@@ -439,37 +476,109 @@ bool sendSwapRequestSlots(void *player, uint8_t sourceContainer,
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueAfterFlush);
   diagLog(kTag, "server path: flush done queue=%p",
           reinterpret_cast<void *>(queueAfterFlush));
-  diagLog(kTag, "server swap request slot=%d offhand=%d netId=%u",
-          static_cast<int>(sourceSlot), static_cast<int>(destSlot), sourceNetId);
+  diagLog(kTag, "server swap request slot=%d offhand=%d srcId=%d",
+          static_cast<int>(sourceSlot), static_cast<int>(destSlot), sourceId);
   return true;
 }
 
-bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
+bool legacySwapStacks(void *player, int inventorySlot,
+                      const void *inventoryStack, const void *offhandStack,
+                      bool expectOffhandTotem) {
+  if (!player || inventorySlot < 0 || !inventoryStack || !offhandStack) {
+    return false;
+  }
+  uintptr_t playerVtable = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
+    return false;
+  }
+  const uintptr_t base = aimbot::mem::gameBase(
+      reinterpret_cast<const void *>(playerVtable));
+  if (!base) return false;
+  const uintptr_t setItem = virtualFunction(player, kPlayerSetItemVtableIndex);
+  const uintptr_t setOffhand =
+      virtualFunction(player, kSetOffhandSlotVtableIndex);
+  if (!setItem || !setOffhand) {
+    diagLog(kTag, "legacy path: missing setters setItem=%p offhand=%p",
+            reinterpret_cast<void *>(setItem),
+            reinterpret_cast<void *>(setOffhand));
+    return false;
+  }
+
+  alignas(16) unsigned char inventoryCopy[kItemStackSize]{};
+  alignas(16) unsigned char offhandCopy[kItemStackSize]{};
+  const auto copy = reinterpret_cast<ItemStackCopyFn>(base + kItemStackCopyCtor);
+  copy(inventoryCopy, inventoryStack);
+  copy(offhandCopy, offhandStack);
+
+  diagLog(kTag,
+          "legacy path: setItem slot=%d set=%p offhand set=%p send=%p",
+          inventorySlot, reinterpret_cast<void *>(setItem),
+          reinterpret_cast<void *>(setOffhand),
+          reinterpret_cast<void *>(
+              virtualFunction(player, kPlayerSendInventoryVtableIndex)));
+  reinterpret_cast<SetPlayerItemFn>(setItem)(player, inventorySlot,
+                                             offhandCopy);
+  reinterpret_cast<ActorOffhandFn>(setOffhand)(player, inventoryCopy);
+
+  const uintptr_t send =
+      virtualFunction(player, kPlayerSendInventoryVtableIndex);
+  if (send) {
+    reinterpret_cast<SendInventoryTransactionFn>(send)(player);
+    diagLog(kTag, "legacy path: sendInventoryTransaction called");
+  } else {
+    diagLog(kTag, "legacy path: sendInventoryTransaction missing");
+  }
+
+  // Verify the game's own setter actually applied the change. If it silently
+  // no-op'd (e.g. player is in a state where inventory writes are blocked),
+  // the caller must fall back instead of assuming a swap happened.
+  void *inventory = playerInventory(player);
+  const bool applied = expectOffhandTotem
+                           ? isTotem(const_cast<void *>(offhandItem(player)))
+                           : isTotem(itemAt(inventory, inventorySlot));
+  if (!applied) {
+    diagLog(kTag, "legacy path: setter did not apply (slot=%d expectOffhand=%d)",
+            inventorySlot, expectOffhandTotem ? 1 : 0);
+    return false;
+  }
+  return true;
+}
+
+int sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
   (void)offhandSlot;
-  if (!player || sourceSlot < 0) return false;
+  if (!player || sourceSlot < 0) return 0;
   void *inventory = playerInventory(player);
   void *source = itemAt(inventory, sourceSlot);
   void *offhand = const_cast<void *>(offhandItem(player));
-  if (!source || !offhand) return false;
+  if (!source || !offhand) return 0;
+  if (legacySwapStacks(player, sourceSlot, source, offhand, true)) return 2;
   uint8_t container = 0;
   uint8_t requestSlot = 0;
   inventoryRequestSlot(sourceSlot, container, requestSlot);
-  return sendSwapRequestSlots(player, container, requestSlot, source,
-                              kContainerOffhand, kOffhandRequestSlot, offhand);
+  return sendModernSwapSlots(player, container, requestSlot, source,
+                             kContainerOffhand, kOffhandRequestSlot, offhand)
+             ? 1
+             : 0;
 }
 
-bool sendRestoreRequest(void *player, int originalSlot, int offhandSlot) {
+int sendRestoreRequest(void *player, int originalSlot, int offhandSlot) {
   (void)offhandSlot;
-  if (!player || originalSlot < 0) return false;
+  if (!player || originalSlot < 0) return 0;
   void *inventory = playerInventory(player);
   void *offhand = const_cast<void *>(offhandItem(player));
+  if (!offhand) return 0;
+  if (legacySwapStacks(player, originalSlot, offhand,
+                       itemAt(inventory, originalSlot), false)) {
+    return 2;
+  }
   void *destination = itemAt(inventory, originalSlot);
-  if (!offhand) return false;
   uint8_t container = 0;
   uint8_t requestSlot = 0;
   inventoryRequestSlot(originalSlot, container, requestSlot);
-  return sendSwapRequestSlots(player, kContainerOffhand, kOffhandRequestSlot,
-                              offhand, container, requestSlot, destination);
+  return sendModernSwapSlots(player, kContainerOffhand, kOffhandRequestSlot,
+                             offhand, container, requestSlot, destination)
+             ? 1
+             : 0;
 }
 
 bool rawSwapStacks(void *a, void *b) {
@@ -575,19 +684,24 @@ void InventorySwap::update() {
       setError(-2);
       return;
     }
-    const bool serverSynced =
+    const int serverSynced =
         sendSwapRequest(player, source, offhandSlotIndex(player));
-    // Атомарный обмен hand <-> исходный слот: ни временный слот, ни
-    // пустой ItemStack не нужны, и предмет не может «потеряться».
-    if (!rawSwapStacks(const_cast<void *>(hand), sourceItem)) {
+    // Legacy setters already moved both stacks locally; only the modern path
+    // needs the raw-copy fallback. 0 means neither path worked.
+    if (serverSynced != 2 &&
+        !rawSwapStacks(const_cast<void *>(hand), sourceItem)) {
       diagLog(kTag, "raw swap on failed hand=%p source=%p", hand, sourceItem);
       setError(-2);
       return;
     }
-    if (!serverSynced) notifyOffhand(player);
+    if (serverSynced == 0) notifyOffhand(player);
+    // Remember the slot the totem came from so disabling swaps the offhand
+    // item back into the same slot instead of dumping the totem in the first
+    // empty slot and stranding e.g. a shield in the hotbar.
+    g_originalSlot.store(source, std::memory_order_relaxed);
     setEquipped(source);
     diagLog(kTag, "equipped totem from slot %d (server=%d)", source,
-            serverSynced ? 1 : 0);
+            serverSynced);
     return;
   }
 
@@ -607,12 +721,14 @@ void InventorySwap::update() {
       setError(-2);
       return;
     }
-    sendRestoreRequest(player, empty, offhandSlotIndex(player));
-    if (!rawSwapStacks(const_cast<void *>(hand), target)) {
+    const int restored =
+        sendRestoreRequest(player, empty, offhandSlotIndex(player));
+    if (restored != 2 &&
+        !rawSwapStacks(const_cast<void *>(hand), target)) {
       setError(-2);
       return;
     }
-    notifyOffhand(player);
+    if (restored == 0) notifyOffhand(player);
     g_originalSlot.store(-1, std::memory_order_relaxed);
     g_lastResult.store(2, std::memory_order_relaxed);
     g_status.store(0, std::memory_order_relaxed);
@@ -625,14 +741,15 @@ void InventorySwap::update() {
     setError(-2);
     return;
   }
-  const bool serverSynced =
+  const int serverSynced =
       sendRestoreRequest(player, original, offhandSlotIndex(player));
-  if (!rawSwapStacks(const_cast<void *>(hand), returnedItem)) {
+  if (serverSynced != 2 &&
+      !rawSwapStacks(const_cast<void *>(hand), returnedItem)) {
     setError(-2);
     return;
   }
-  if (!serverSynced) notifyOffhand(player);
-  diagLog(kTag, "server restore=%d", serverSynced ? 1 : 0);
+  if (serverSynced == 0) notifyOffhand(player);
+  diagLog(kTag, "server restore=%d", serverSynced);
   g_originalSlot.store(-1, std::memory_order_relaxed);
   g_lastResult.store(2, std::memory_order_relaxed);
   g_status.store(0, std::memory_order_relaxed);
