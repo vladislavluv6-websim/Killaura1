@@ -40,6 +40,8 @@ constexpr uintptr_t kLoopbackPacketSenderVtable = 0x13B3AC00;
 constexpr size_t kSendToServerVtableIndex = 5;
 constexpr uintptr_t kPlayerActionCtor = 0xDA9CBC4;
 constexpr size_t kPlayerActionSize = 0x80;
+constexpr uintptr_t kInteractCtor = 0xC62C098;
+constexpr size_t kInteractSize = 0x70;
 constexpr uintptr_t kContainerCloseCtor = 0xC761048;
 constexpr size_t kContainerCloseSize = 0x68;
 constexpr uint8_t kPlayerActionOpenInventory = 6;
@@ -557,14 +559,15 @@ bool openHiddenInventory(void *player, uintptr_t base, void *sender) {
     diagLog(kTag, "hidden open: runtime id unavailable");
     return false;
   }
-  void *packet = createRawPacket(base, kPlayerActionCtor, kPlayerActionSize);
+  // Opening the player inventory is an InteractPacket (ID 0x21), not a
+  // PlayerAction. Sourceblix uses InteractPacket::Action::OpenInventory (6)
+  // with the actor runtime id as target. Android layout confirmed by the
+  // native Interact ctor at 0xc62c098 and serializer.
+  void *packet = createRawPacket(base, kInteractCtor, kInteractSize);
   if (!packet) return false;
-  // Android 1.26.60 PlayerAction layout: block pos +0x3c, face +0x48,
-  // action +0x4c, actor runtime id +0x50 (confirmed from native serializer
-  // keys "Face", "Action", "Actor Runtime ID").
-  *reinterpret_cast<int32_t *>(static_cast<char *>(packet) + 0x4c) =
+  *reinterpret_cast<uint8_t *>(static_cast<char *>(packet) + 0x30) =
       kPlayerActionOpenInventory;
-  *reinterpret_cast<int64_t *>(static_cast<char *>(packet) + 0x50) = runtime;
+  *reinterpret_cast<int64_t *>(static_cast<char *>(packet) + 0x38) = runtime;
   const bool sent = sendToServer(sender, packet);
   std::free(packet);
   diagLog(kTag, "hidden open runtime=%lld sent=%d sender=%p",
@@ -1325,7 +1328,7 @@ void noteNativeOutgoing(void *packet) {
   const int id = reinterpret_cast<GetPacketIdFn>(getId)(packet);
   uint8_t action = 0;
   if (id == 0x21) {
-    aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x4c, action);
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, action);
     if (action != kPlayerActionOpenInventory) return;
   } else if (id != 0x2f) {
     return;
