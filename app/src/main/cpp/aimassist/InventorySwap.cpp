@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -93,6 +94,34 @@ std::atomic<int> g_status{0};
 std::atomic<int> g_originalSlot{-1};
 std::atomic<bool> g_armed{false};
 
+// Hidden inventory session. The server only accepts ItemStackRequest while it
+// believes a container is open, so the open packet must reach the server
+// before the request and the close must wait for the response. Sending
+// open -> request -> close in one tick is what makes the server kick.
+constexpr int64_t kOpenAckDelayMs = 250;
+constexpr int64_t kResponseWaitMs = 700;
+constexpr int64_t kSessionTimeoutMs = 5000;
+
+struct HiddenSwapSession {
+  bool active = false;
+  void *builder = nullptr;
+  void *sender = nullptr;
+  uintptr_t base = 0;
+  int phase = 0; // 1 = open sent, request prepared; 2 = request flushed
+  int64_t phaseStart = 0;
+  int64_t started = 0;
+  int sourceSlot = -1;
+  int destSlot = -1;
+};
+
+HiddenSwapSession g_hidden;
+
+int64_t nowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 using ContainerRemoveItemFn = void (*)(void *, int, int);
 uintptr_t virtualFunction(void *object, size_t index);
 bool isTotem(void *stack);
@@ -137,6 +166,7 @@ bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot
 void *findPacketSender(void *client, uintptr_t base);
 bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender);
+void advanceHiddenSession();
 void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
   // BDS/1.26 uses CombinedHotbarAndInventory for the whole 0..35 player
   // inventory, exactly like the vanilla container UI path.
@@ -491,6 +521,54 @@ bool closeHiddenInventory(uintptr_t base, void *sender) {
   return sent;
 }
 
+void advanceHiddenSession() {
+  if (!g_hidden.active) return;
+  const int64_t now = nowMs();
+  const int64_t elapsed = now - g_hidden.started;
+
+  if (g_hidden.phase == 1 && now - g_hidden.phaseStart >= kOpenAckDelayMs) {
+    uintptr_t vtable = 0;
+    bool valid = aimbot::mem::read(
+        reinterpret_cast<uintptr_t>(g_hidden.builder), vtable);
+    if (!valid || vtable != g_hidden.base + kRequestBuilderVtable) {
+      diagLog(kTag, "hidden session: builder invalid vt=%p, abort",
+              reinterpret_cast<void *>(vtable));
+      closeHiddenInventory(g_hidden.base, g_hidden.sender);
+      g_hidden = HiddenSwapSession{};
+      return;
+    }
+    uint8_t gate = 0;
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(g_hidden.builder) + 0x8, gate);
+    if (gate == 0) {
+      const uint8_t enabled = 1;
+      aimbot::mem::write(reinterpret_cast<uintptr_t>(g_hidden.builder) + 0x8,
+                         enabled);
+      diagLog(kTag, "hidden session: gate forced 0 -> 1");
+    }
+    reinterpret_cast<RequestLifecycleFn>(g_hidden.base + kTakeRequest)(
+        g_hidden.builder);
+    uintptr_t queued = 0;
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(g_hidden.builder) + 0x68,
+                      queued);
+    reinterpret_cast<RequestLifecycleFn>(g_hidden.base + kFlushRequests)(
+        g_hidden.builder);
+    diagLog(kTag, "hidden session: request flushed after open delay queue=%p",
+            reinterpret_cast<void *>(queued));
+    g_hidden.phase = 2;
+    g_hidden.phaseStart = now;
+    return;
+  }
+
+  const bool responseWindowPassed =
+      g_hidden.phase == 2 && now - g_hidden.phaseStart >= kResponseWaitMs;
+  if (responseWindowPassed || elapsed >= kSessionTimeoutMs) {
+    closeHiddenInventory(g_hidden.base, g_hidden.sender);
+    diagLog(kTag, "hidden session: closed phase=%d elapsed=%lldms",
+            g_hidden.phase, static_cast<long long>(elapsed));
+    g_hidden = HiddenSwapSession{};
+  }
+}
+
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack) {
   std::memset(&out, 0, sizeof(out));
@@ -517,10 +595,22 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   const uintptr_t base = aimbot::mem::gameBase(
       reinterpret_cast<const void *>(playerVtable));
   if (!base) return false;
+  if (g_hidden.active) {
+    diagLog(kTag, "server path: hidden session already active");
+    return false;
+  }
   void *sender = findPacketSender(client, base);
+  if (!sender) {
+    diagLog(kTag, "server path: packet sender unavailable");
+    return false;
+  }
   // ItemStackRequest is only accepted while the server thinks a container is
   // open. The vanilla client sends PlayerAction(OpenInventory) for that.
-  if (sender) openHiddenInventory(player, base, sender);
+  if (!openHiddenInventory(player, base, sender)) return false;
+  const auto abortHidden = [&]() {
+    closeHiddenInventory(base, sender);
+    return false;
+  };
 
   const uintptr_t vtable = base + kRequestBuilderVtable;
   void *builder = findRequestBuilder(player, vtable);
@@ -528,7 +618,7 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   if (!builder) {
     diagLog(kTag, "server path: request builder not found (player=%p client=%p)",
             player, client);
-    return false;
+    return abortHidden();
   }
 
   uintptr_t netManager = 0;
@@ -536,7 +626,7 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   if (!aimbot::mem::isPlausiblePointer(netManager)) {
     diagLog(kTag, "server path: invalid builder=%p net=%p", builder,
             reinterpret_cast<void *>(netManager));
-    return false;
+    return abortHidden();
   }
 
   int32_t sourceTag = -1;
@@ -561,13 +651,13 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   if (sourceTag != 0 || sourceId <= 0) {
     diagLog(kTag, "server path: source is not server-authoritative (tag=%d id=%d)",
             sourceTag, sourceId);
-    return false;
+    return abortHidden();
   }
   if (destStack && !isEmptyStack(destStack) &&
       (destTag != 0 || destId <= 0)) {
     diagLog(kTag, "server path: destination is not server-authoritative (tag=%d id=%d)",
             destTag, destId);
-    return false;
+    return abortHidden();
   }
 
   ItemStackRequestSlotInfo src{};
@@ -575,7 +665,7 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   if (!fillSlotInfo(src, sourceContainer, sourceSlot, sourceStack) ||
       !fillSlotInfo(dst, destContainer, destSlot, destStack)) {
     diagLog(kTag, "server path: slot info read failed");
-    return false;
+    return abortHidden();
   }
 
   void *actionAB = nullptr;
@@ -586,7 +676,7 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   makeSwap(&actionBA, &dst, &src);
   if (!actionAB || !actionBA) {
     diagLog(kTag, "server path: action allocation failed");
-    return false;
+    return abortHidden();
   }
 
   reinterpret_cast<InitRequestFn>(base + kInitRequest)(builder, 1);
@@ -595,7 +685,7 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   if (!aimbot::mem::isPlausiblePointer(requestData)) {
     diagLog(kTag, "server path: init failed builder=%p data=%p", builder,
             reinterpret_cast<void *>(requestData));
-    return false;
+    return abortHidden();
   }
   diagLog(kTag,
           "server path: builder=%p net=%p data=%p src=%u/%u dst=%u/%u "
@@ -608,41 +698,30 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   if (actionAB) {
     diagLog(kTag, "server path: first action rejected type=%u",
             static_cast<unsigned>(reinterpret_cast<uint8_t *>(actionAB)[0x58]));
-    return false;
+    return abortHidden();
   }
   reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
                                                                  &actionBA);
   if (actionBA) {
     diagLog(kTag, "server path: second action rejected type=%u",
             static_cast<unsigned>(reinterpret_cast<uint8_t *>(actionBA)[0x58]));
-    return false;
+    return abortHidden();
   }
   diagLog(kTag, "server path: add done");
-  uint8_t gate = 0;
-  uint8_t started = 0;
   uintptr_t queueBefore = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x8, gate);
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x58, started);
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueBefore);
-  diagLog(kTag, "server path: gate=%u started=%u queue=%p", gate, started,
+  diagLog(kTag, "server path: request prepared, waiting open ack queue=%p",
           reinterpret_cast<void *>(queueBefore));
-  if (gate == 0) {
-    const uint8_t enabled = 1;
-    aimbot::mem::write(reinterpret_cast<uintptr_t>(builder) + 0x8, enabled);
-    diagLog(kTag, "server path: gate forced 0 -> 1");
-  }
-  reinterpret_cast<RequestLifecycleFn>(base + kTakeRequest)(builder);
-  uintptr_t queueAfterTake = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueAfterTake);
-  diagLog(kTag, "server path: take done queue=%p",
-          reinterpret_cast<void *>(queueAfterTake));
-  reinterpret_cast<RequestLifecycleFn>(base + kFlushRequests)(builder);
-  uintptr_t queueAfterFlush = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueAfterFlush);
-  diagLog(kTag, "server path: flush done queue=%p",
-          reinterpret_cast<void *>(queueAfterFlush));
-  if (sender) closeHiddenInventory(base, sender);
-  diagLog(kTag, "server swap request slot=%d offhand=%d srcId=%d",
+  g_hidden.active = true;
+  g_hidden.builder = builder;
+  g_hidden.sender = sender;
+  g_hidden.base = base;
+  g_hidden.phase = 1;
+  g_hidden.phaseStart = nowMs();
+  g_hidden.started = g_hidden.phaseStart;
+  g_hidden.sourceSlot = static_cast<int>(sourceSlot);
+  g_hidden.destSlot = static_cast<int>(destSlot);
+  diagLog(kTag, "server swap queued slot=%d offhand=%d srcId=%d",
           static_cast<int>(sourceSlot), static_cast<int>(destSlot), sourceId);
   return true;
 }
@@ -792,6 +871,11 @@ void InventorySwap::request(bool enabled) {
 }
 
 void InventorySwap::update() {
+  advanceHiddenSession();
+  // A requested action waits until the previous hidden session has flushed
+  // its request and closed, otherwise two container sessions overlap and the
+  // server rejects both.
+  if (g_hidden.active) return;
   const Pending pending = static_cast<Pending>(g_action.exchange(
       static_cast<int>(Pending::None), std::memory_order_acq_rel));
   if (pending == Pending::None) return;
