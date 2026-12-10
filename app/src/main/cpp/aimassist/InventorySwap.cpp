@@ -250,12 +250,10 @@ void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
 bool isEmptyStack(const void *stack) {
   if (!stack) return true;
   uint8_t count = 0;
-  uint8_t valid = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + 0x22, count) ||
-      !aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + 0x23, valid)) {
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + 0x22, count)) {
     return true;
   }
-  return count == 0 || valid == 0;
+  return count == 0;
 }
 
 void *validInventory(void *candidate) {
@@ -675,7 +673,7 @@ bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot
   std::memset(&out, 0, sizeof(out));
   out.container = container;
   out.slot = slot;
-  if (!stack || isEmptyStack(stack)) return true;
+  if (!stack || stackCount(stack) == 0) return true;
   uint8_t tag = 1;
   if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetIdTag,
                          tag) ||
@@ -1159,24 +1157,42 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
     return false;
   }
   void *inventory = playerInventory(player);
-  if (!inventory) return false;
+  if (!inventory) {
+    diagLog(kTag, "begin: inventory unavailable");
+    return false;
+  }
   void *first = kind == Pending::On ? itemAt(inventory, inventorySlot)
                                     : const_cast<void *>(offhandItem(player));
   void *second = kind == Pending::On
                      ? const_cast<void *>(offhandItem(player))
                      : itemAt(inventory, inventorySlot);
-  if (!first || !second) return false;
-  if (isEmptyStack(first) && isEmptyStack(second)) return false;
+  if (!first || !second) {
+    diagLog(kTag, "begin: missing stack first=%p second=%p", first, second);
+    return false;
+  }
+  if (stackCount(first) == 0 && stackCount(second) == 0) {
+    diagLog(kTag, "begin: both stacks empty");
+    return false;
+  }
   void *client = ClientBridge::instance().getClientInstance();
   uintptr_t playerVtable = 0;
   if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
+    diagLog(kTag, "begin: player vtable unreadable");
     return false;
   }
   const uintptr_t base = aimbot::mem::gameBase(
       reinterpret_cast<const void *>(playerVtable));
-  if (!base) return false;
+  if (!base) {
+    diagLog(kTag, "begin: base unavailable vt=%p",
+            reinterpret_cast<void *>(playerVtable));
+    return false;
+  }
   void *sender = findPacketSender(client, base);
-  if (!sender) return false;
+  if (!sender) {
+    diagLog(kTag, "begin: packet sender unavailable client=%p base=%p", client,
+            reinterpret_cast<void *>(base));
+    return false;
+  }
 
   PendingSwap task{};
   task.active = true;
@@ -1201,6 +1217,7 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
   }
   if (!snapshotStack(first, task.firstBefore) ||
       !snapshotStack(second, task.secondBefore)) {
+    diagLog(kTag, "begin: snapshot failed first=%p second=%p", first, second);
     return false;
   }
   task.firstCount = stackCount(first);
@@ -1217,6 +1234,7 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
   g_session.lateUntil = 0;
   g_session.touched = task.started;
   if (!openHiddenInventory(player, base, sender)) {
+    diagLog(kTag, "begin: hidden open send failed");
     g_session = InventorySession{};
     g_pending = PendingSwap{};
     return false;
@@ -1427,8 +1445,8 @@ void InventorySwap::update() {
   }
   void *inventory = playerInventory(player);
   if (!inventory) {
-    diagLog(kTag, "container unavailable player=%p", player);
-    setError(-2);
+    diagLog(kTag, "container unavailable player=%p (will retry)", player);
+    g_action.store(static_cast<int>(pending), std::memory_order_release);
     return;
   }
   const void *hand = offhandItem(player);

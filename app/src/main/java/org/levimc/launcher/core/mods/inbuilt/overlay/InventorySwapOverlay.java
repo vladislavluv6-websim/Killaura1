@@ -86,7 +86,7 @@ public class InventorySwapOverlay extends BaseOverlayButton {
                 }
                 return;
             }
-            if (++resultAttempts < 16) {
+            if (++resultAttempts < 60) {
                 pollResult();
             } else {
                 wantActive = false;
