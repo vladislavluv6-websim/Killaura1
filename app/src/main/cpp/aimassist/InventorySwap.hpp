@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 namespace aimbot {
 
 class InventorySwap {
@@ -9,6 +11,7 @@ public:
   void reset();
   void request(bool enabled);
   void update();
+  void installPacketHooks(uintptr_t libStart);
 
   int status() const;
   int lastResult() const;

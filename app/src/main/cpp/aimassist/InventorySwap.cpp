@@ -1,12 +1,17 @@
 #include "InventorySwap.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
+#include <mutex>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <cstring>
+
+#include "pl/memory/Hook.hpp"
 
 #include "ClientBridge.hpp"
 #include "DiagLog.hpp"
@@ -94,27 +99,95 @@ std::atomic<int> g_status{0};
 std::atomic<int> g_originalSlot{-1};
 std::atomic<bool> g_armed{false};
 
-// Hidden inventory session. The server only accepts ItemStackRequest while it
-// believes a container is open, so the open packet must reach the server
-// before the request and the close must wait for the response. Sending
-// open -> request -> close in one tick is what makes the server kick.
-constexpr int64_t kOpenAckDelayMs = 250;
-constexpr int64_t kResponseWaitMs = 700;
-constexpr int64_t kSessionTimeoutMs = 5000;
+// 1.26.60.4 packet ABI. These are the PacketHandlerDispatcherInstance
+// <...,0>::handle thunks and LoopbackPacketSender::send/sendTo. They are the
+// same interception points the reference implementation uses; hidden
+// ContainerOpen/ContainerClose and owned ItemStackResponse batches are
+// swallowed before the native handler ever sees them.
+constexpr uintptr_t kContainerOpenHandle = 0xcc52328;
+constexpr uintptr_t kContainerCloseHandle = 0xcc523f8;
+constexpr uintptr_t kItemStackResponseHandle = 0xcc54efc;
+constexpr uintptr_t kLoopbackSend = 0xcc8934c;
+constexpr uintptr_t kLoopbackSendTo = 0xcc893d8;
+constexpr uintptr_t kRequestDataVtable = 0x13d21B78;
+constexpr uintptr_t kItemStackRequestCtor = 0xC644DF0;
+constexpr size_t kItemStackRequestSize = 0x50;
+constexpr uintptr_t kItemStackItem = 0x08;
+constexpr uintptr_t kItemStackAux = 0x20;
+constexpr uintptr_t kItemStackCount = 0x22;
+constexpr int64_t kOpenAckTimeoutMs = 3000;
+constexpr int64_t kServerIdTimeoutMs = 2000;
+constexpr int64_t kResponseTimeoutMs = 2500;
+constexpr int64_t kLateWindowMs = 800;
+constexpr int64_t kCloseReplyWindowMs = 3000;
+constexpr int64_t kIdleCloseMs = 50;
 
-struct HiddenSwapSession {
-  bool active = false;
-  void *builder = nullptr;
-  void *sender = nullptr;
-  uintptr_t base = 0;
-  int phase = 0; // 1 = open sent, request prepared; 2 = request flushed
-  int64_t phaseStart = 0;
-  int64_t started = 0;
-  int sourceSlot = -1;
-  int destSlot = -1;
+struct SlotResult {
+  bool present = false;
+  int count = 0;
+  int32_t netId = 0;
 };
 
-HiddenSwapSession g_hidden;
+struct PendingSwap {
+  bool active = false;
+  Pending kind = Pending::None;
+  void *player = nullptr;
+  void *inventory = nullptr;
+  int sourceSlot = -1; // inventory slot, also restore destination
+  uint8_t firstContainer = 0;
+  uint8_t firstRequestSlot = 0;
+  uint8_t secondContainer = 0;
+  uint8_t secondRequestSlot = 0;
+  std::array<unsigned char, kItemStackSize> firstBefore{};
+  std::array<unsigned char, kItemStackSize> secondBefore{};
+  int firstCount = 0;
+  int secondCount = 0;
+  int32_t request = 0;
+  int64_t started = 0;
+  int64_t submittedAt = 0;
+  bool submitted = false;
+  bool cancelled = false;
+  bool ownsScreen = false;
+  bool openAcknowledged = false;
+  int response = -1;
+  SlotResult firstResult{};
+  SlotResult secondResult{};
+};
+
+struct InventorySession {
+  void *player = nullptr;
+  void *sender = nullptr;
+  uintptr_t base = 0;
+  bool open = false;
+  bool acknowledged = false;
+  bool closeAckPending = false;
+  int64_t touched = 0;
+  int64_t lateUntil = 0;
+};
+
+struct RetiredRequest {
+  int32_t id = 0;
+  int64_t expires = 0;
+};
+
+thread_local bool g_ownPacket = false;
+std::recursive_mutex g_mutex;
+PendingSwap g_pending;
+InventorySession g_session;
+std::deque<RetiredRequest> g_retired;
+std::deque<int64_t> g_closeReplies;
+int32_t g_nextRequest = -1000001;
+bool g_hooksInstalled = false;
+bool g_hooksReady = false;
+
+using PacketHandleFn = void (*)(void *, void *, void *, void **);
+using GetPacketIdFn = int (*)(void *);
+using LoopbackSendFn = void (*)(void *, void *);
+PacketHandleFn g_openHandlerOriginal = nullptr;
+PacketHandleFn g_closeHandlerOriginal = nullptr;
+PacketHandleFn g_responseHandlerOriginal = nullptr;
+LoopbackSendFn g_sendOriginal = nullptr;
+LoopbackSendFn g_sendToOriginal = nullptr;
 
 int64_t nowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -160,30 +233,19 @@ uintptr_t virtualFunction(void *object, size_t index) {
 }
 
 bool inventoryItems(void *inventory, uintptr_t &begin, uintptr_t &end);
-void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable);
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack);
 void *findPacketSender(void *client, uintptr_t base);
 bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender);
 void advanceHiddenSession();
+bool beginPendingSwap(void *player, int inventorySlot, Pending kind);
 void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
   // BDS/1.26 uses CombinedHotbarAndInventory for the whole 0..35 player
   // inventory, exactly like the vanilla container UI path.
   container = 12;
   requestSlot = static_cast<uint8_t>(slot);
 }
-bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
-                         uint8_t sourceSlot, const void *sourceStack,
-                         uint8_t destContainer, uint8_t destSlot,
-                         const void *destStack);
-bool legacySwapStacks(void *player, int inventorySlot,
-                      const void *inventoryStack, const void *offhandStack,
-                      bool expectOffhandTotem);
-// 0 = not sent, 1 = modern request sent (local stack unchanged),
-// 2 = legacy setters applied locally and sent.
-int sendSwapRequest(void *player, int sourceSlot, int offhandSlot);
-int sendRestoreRequest(void *player, int originalSlot, int offhandSlot);
 
 bool isEmptyStack(const void *stack) {
   if (!stack) return true;
@@ -475,7 +537,10 @@ bool sendToServer(void *sender, void *packet) {
             reinterpret_cast<void *>(vtable), reinterpret_cast<void *>(fn));
     return false;
   }
+  const bool previousOwn = g_ownPacket;
+  g_ownPacket = true;
   reinterpret_cast<SendToServerFn>(fn)(sender, packet);
+  g_ownPacket = previousOwn;
   return true;
 }
 
@@ -496,9 +561,12 @@ bool openHiddenInventory(void *player, uintptr_t base, void *sender) {
   }
   void *packet = createRawPacket(base, kPlayerActionCtor, kPlayerActionSize);
   if (!packet) return false;
-  *reinterpret_cast<uint8_t *>(static_cast<char *>(packet) + 0x30) =
+  // Android 1.26.60 PlayerAction layout: block pos +0x3c, face +0x48,
+  // action +0x4c, actor runtime id +0x50 (confirmed from native serializer
+  // keys "Face", "Action", "Actor Runtime ID").
+  *reinterpret_cast<int32_t *>(static_cast<char *>(packet) + 0x4c) =
       kPlayerActionOpenInventory;
-  *reinterpret_cast<int64_t *>(static_cast<char *>(packet) + 0x38) = runtime;
+  *reinterpret_cast<int64_t *>(static_cast<char *>(packet) + 0x50) = runtime;
   const bool sent = sendToServer(sender, packet);
   std::free(packet);
   diagLog(kTag, "hidden open runtime=%lld sent=%d sender=%p",
@@ -521,52 +589,85 @@ bool closeHiddenInventory(uintptr_t base, void *sender) {
   return sent;
 }
 
-void advanceHiddenSession() {
-  if (!g_hidden.active) return;
-  const int64_t now = nowMs();
-  const int64_t elapsed = now - g_hidden.started;
+bool rawSwapStacks(void *a, void *b);
 
-  if (g_hidden.phase == 1 && now - g_hidden.phaseStart >= kOpenAckDelayMs) {
-    uintptr_t vtable = 0;
-    bool valid = aimbot::mem::read(
-        reinterpret_cast<uintptr_t>(g_hidden.builder), vtable);
-    if (!valid || vtable != g_hidden.base + kRequestBuilderVtable) {
-      diagLog(kTag, "hidden session: builder invalid vt=%p, abort",
-              reinterpret_cast<void *>(vtable));
-      closeHiddenInventory(g_hidden.base, g_hidden.sender);
-      g_hidden = HiddenSwapSession{};
-      return;
-    }
-    uint8_t gate = 0;
-    aimbot::mem::read(reinterpret_cast<uintptr_t>(g_hidden.builder) + 0x8, gate);
-    if (gate == 0) {
-      const uint8_t enabled = 1;
-      aimbot::mem::write(reinterpret_cast<uintptr_t>(g_hidden.builder) + 0x8,
-                         enabled);
-      diagLog(kTag, "hidden session: gate forced 0 -> 1");
-    }
-    reinterpret_cast<RequestLifecycleFn>(g_hidden.base + kTakeRequest)(
-        g_hidden.builder);
-    uintptr_t queued = 0;
-    aimbot::mem::read(reinterpret_cast<uintptr_t>(g_hidden.builder) + 0x68,
-                      queued);
-    reinterpret_cast<RequestLifecycleFn>(g_hidden.base + kFlushRequests)(
-        g_hidden.builder);
-    diagLog(kTag, "hidden session: request flushed after open delay queue=%p",
-            reinterpret_cast<void *>(queued));
-    g_hidden.phase = 2;
-    g_hidden.phaseStart = now;
-    return;
+void pruneRetired(int64_t now) {
+  while (!g_retired.empty() && g_retired.front().expires <= now) {
+    g_retired.pop_front();
   }
+}
 
-  const bool responseWindowPassed =
-      g_hidden.phase == 2 && now - g_hidden.phaseStart >= kResponseWaitMs;
-  if (responseWindowPassed || elapsed >= kSessionTimeoutMs) {
-    closeHiddenInventory(g_hidden.base, g_hidden.sender);
-    diagLog(kTag, "hidden session: closed phase=%d elapsed=%lldms",
-            g_hidden.phase, static_cast<long long>(elapsed));
-    g_hidden = HiddenSwapSession{};
+void retireRequest(int32_t id, int64_t now) {
+  if (!id) return;
+  pruneRetired(now);
+  for (const auto &entry : g_retired) {
+    if (entry.id == id) return;
   }
+  g_retired.push_back({id, now + 10000});
+  while (g_retired.size() > 64) g_retired.pop_front();
+}
+
+bool isRetired(int32_t id, int64_t now) {
+  pruneRetired(now);
+  for (const auto &entry : g_retired) {
+    if (entry.id == id) return true;
+  }
+  return false;
+}
+
+bool snapshotStack(const void *stack,
+                   std::array<unsigned char, kItemStackSize> &out) {
+  if (!stack) return false;
+  return aimbot::mem::read(reinterpret_cast<uintptr_t>(stack), out.data(),
+                           out.size());
+}
+
+int stackCount(const void *stack) {
+  uint8_t count = 0;
+  if (!stack ||
+      !aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackCount,
+                         count)) {
+    return 0;
+  }
+  return count;
+}
+
+bool sameStackContent(const void *a, const void *b) {
+  if (!a || !b) return false;
+  const int countA = stackCount(a);
+  const int countB = stackCount(b);
+  if (countA == 0 && countB == 0) return true;
+  uintptr_t itemA = 0;
+  uintptr_t itemB = 0;
+  uint16_t auxA = 0;
+  uint16_t auxB = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(a) + kItemStackItem, itemA);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(b) + kItemStackItem, itemB);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(a) + kItemStackAux, auxA);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(b) + kItemStackAux, auxB);
+  return itemA == itemB && countA == countB && auxA == auxB;
+}
+
+bool serverStackId(const void *stack, int32_t &id) {
+  if (!stack) return false;
+  uint8_t count = 0;
+  uint8_t tag = 1;
+  int32_t value = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackCount,
+                         count) ||
+      !aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetIdTag,
+                         tag) ||
+      !aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
+                         value)) {
+    return false;
+  }
+  if (count == 0) {
+    id = 0;
+    return true;
+  }
+  if (tag != 0 || value <= 0) return false;
+  id = value;
+  return true;
 }
 
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
@@ -574,19 +675,498 @@ bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot
   std::memset(&out, 0, sizeof(out));
   out.container = container;
   out.slot = slot;
-  // Empty slots must carry an empty net-id variant. Copying +0x80 from an
-  // empty ItemStack can preserve a stale server/request id and makes the
-  // server reject the whole request.
   if (!stack || isEmptyStack(stack)) return true;
+  uint8_t tag = 1;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetIdTag,
+                         tag) ||
+      tag != 0) {
+    diagLog(kTag, "fillSlotInfo: predicted network id tag=%u",
+            static_cast<unsigned>(tag));
+    return false;
+  }
   return aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
                            out.netId.bytes, sizeof(out.netId.bytes));
 }
 
-bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
-                          uint8_t sourceSlot, const void *sourceStack,
-                          uint8_t destContainer, uint8_t destSlot,
-                          const void *destStack) {
-  if (!player || !sourceStack) return false;
+void setServerStack(void *stack, const SlotResult &result) {
+  if (!stack) return;
+  const uint8_t count =
+      static_cast<uint8_t>(std::clamp(result.count, 0, 255));
+  aimbot::mem::write(reinterpret_cast<uintptr_t>(stack) + kItemStackCount,
+                     count);
+  std::array<unsigned char, 0x18> netId{};
+  const int32_t value = result.count > 0 ? result.netId : 0;
+  std::memcpy(netId.data(), &value, sizeof(value));
+  aimbot::mem::write(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
+                     netId.data(), netId.size());
+}
+
+bool spanValid(uintptr_t begin, uintptr_t end, size_t stride, size_t limit) {
+  if (!begin && !end) return true;
+  if (!begin || !end || end < begin || stride == 0) return false;
+  const uintptr_t bytes = end - begin;
+  return (bytes % stride) == 0 && (bytes / stride) <= limit;
+}
+
+void releaseSessionLocked() {
+  if (!g_session.open) return;
+  const bool acknowledged = g_session.acknowledged;
+  void *sender = g_session.sender;
+  const uintptr_t base = g_session.base;
+  g_session.open = false;
+  g_session.acknowledged = false;
+  g_session.closeAckPending = false;
+  g_session.lateUntil = acknowledged ? 0 : nowMs() + kLateWindowMs;
+  if (sender && base) {
+    const int64_t now = nowMs();
+    g_closeReplies.push_back(now + kCloseReplyWindowMs);
+    while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
+    closeHiddenInventory(base, sender);
+  } else {
+    g_session = InventorySession{};
+  }
+}
+
+void cancelPendingLocked() {
+  if (!g_pending.active) return;
+  g_pending.cancelled = true;
+  if (!g_pending.submitted) g_pending.response = 255;
+}
+
+bool consumeCloseReply(int64_t now, bool serverInitiated) {
+  while (!g_closeReplies.empty() && g_closeReplies.front() <= now) {
+    g_closeReplies.pop_front();
+  }
+  if (serverInitiated || g_closeReplies.empty()) return false;
+  g_closeReplies.pop_front();
+  return true;
+}
+
+bool suppressIncomingOpen(void *packet) {
+  if (!packet) return false;
+  auto *bytes = static_cast<unsigned char *>(packet);
+  uint8_t container = 0;
+  uint8_t type = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x30, container);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x31, type);
+  const int64_t now = nowMs();
+  const bool hiddenInventory = container == 0 && type == 0xff;
+  const bool owned =
+      g_session.open || g_session.closeAckPending || now < g_session.lateUntil;
+  if (hiddenInventory && owned) {
+    if (g_session.open) {
+      g_session.acknowledged = true;
+      g_session.touched = now;
+      if (g_pending.active && g_pending.ownsScreen &&
+          !g_pending.openAcknowledged) {
+        g_pending.openAcknowledged = true;
+        g_pending.started = now;
+      }
+      diagLog(kTag, "hidden open acknowledged");
+    } else {
+      g_session.closeAckPending = true;
+      diagLog(kTag, "late hidden open, close ack pending");
+    }
+    return true;
+  }
+  if (!hiddenInventory) {
+    // A real UI window belongs to the user. Relinquish the private holder and
+    // never let a pending unsent swap fight the user's screen.
+    cancelPendingLocked();
+    g_session = InventorySession{};
+    return false;
+  }
+  return false;
+}
+
+bool suppressIncomingClose(void *packet) {
+  if (!packet) return false;
+  auto *bytes = static_cast<unsigned char *>(packet);
+  uint8_t container = 0;
+  uint8_t serverInitiated = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x2c, container);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x2e, serverInitiated);
+  const int64_t now = nowMs();
+  if (container == 0 && serverInitiated == 0 &&
+      consumeCloseReply(now, serverInitiated != 0)) {
+    diagLog(kTag, "private close reply swallowed");
+    return true;
+  }
+  const bool owned =
+      g_session.open || g_session.closeAckPending || now < g_session.lateUntil;
+  if (container != 0 || !owned) return false;
+  g_session.open = false;
+  g_session.acknowledged = false;
+  g_session.lateUntil = now + kLateWindowMs;
+  g_session.closeAckPending = serverInitiated != 0;
+  if (g_pending.active && g_pending.ownsScreen) {
+    g_pending.ownsScreen = false;
+    if (!g_pending.submitted) g_pending.response = 255;
+  }
+  diagLog(kTag, "hidden close swallowed server=%u",
+          static_cast<unsigned>(serverInitiated));
+  return true;
+}
+
+void applyResponseEntry(const unsigned char *entry, int64_t now) {
+  const int32_t request =
+      *reinterpret_cast<const int32_t *>(entry + 0x10);
+  const bool current = g_pending.active && g_pending.submitted &&
+                       request == g_pending.request;
+  const bool retired = isRetired(request, now);
+  diagLog(kTag, "response entry req=%d status=%u current=%d retired=%d",
+          request, static_cast<unsigned>(entry[0]), current ? 1 : 0,
+          retired ? 1 : 0);
+  if (!current) return;
+
+  auto &task = g_pending;
+  const int status = entry[0];
+  SlotResult firstResult{};
+  SlotResult secondResult{};
+  bool valid = true;
+  uintptr_t containers = 0;
+  uintptr_t containersEnd = 0;
+  std::memcpy(&containers, entry + 0x18, sizeof(containers));
+  std::memcpy(&containersEnd, entry + 0x20, sizeof(containersEnd));
+  if (status == 0 &&
+      !spanValid(containers, containersEnd, 0x28, 64)) {
+    valid = false;
+  }
+  for (uintptr_t container = containers;
+       status == 0 && valid && container && container < containersEnd;
+       container += 0x28) {
+    unsigned char containerHeader[0x28]{};
+    if (!aimbot::mem::read(container, containerHeader,
+                           sizeof(containerHeader))) {
+      valid = false;
+      break;
+    }
+    uintptr_t slots = 0;
+    uintptr_t slotsEnd = 0;
+    std::memcpy(&slots, containerHeader + 0x10, sizeof(slots));
+    std::memcpy(&slotsEnd, containerHeader + 0x18, sizeof(slotsEnd));
+    if (!spanValid(slots, slotsEnd, 0x58, 64)) {
+      valid = false;
+      break;
+    }
+    for (uintptr_t slot = slots; slot && slot < slotsEnd; slot += 0x58) {
+      unsigned char item[0x58]{};
+      if (!aimbot::mem::read(slot, item, sizeof(item))) {
+        valid = false;
+        break;
+      }
+      SlotResult value{true, item[2], 0};
+      std::memcpy(&value.netId, item + 4, sizeof(value.netId));
+      const int name = containerHeader[0];
+      const int index = item[1];
+      if (value.netId < 0 || (value.count > 0 && value.netId == 0)) {
+        valid = false;
+        break;
+      }
+      const auto matches = [&](int wanted, int wantedSlot) {
+        const bool sameContainer =
+            name == wanted || (wanted == 12 && (name == 28 || name == 29));
+        return sameContainer &&
+               (index == wantedSlot ||
+                (wanted == 34 && index == 0 && wantedSlot == 1));
+      };
+      const auto assign = [&](SlotResult &destination) {
+        if (destination.present &&
+            (destination.count != value.count ||
+             destination.netId != value.netId)) {
+          valid = false;
+        } else {
+          destination = value;
+        }
+      };
+      if (matches(task.firstContainer, task.firstRequestSlot)) {
+        assign(firstResult);
+      }
+      if (matches(task.secondContainer, task.secondRequestSlot)) {
+        assign(secondResult);
+      }
+    }
+  }
+  if (status == 0 && (!firstResult.present || !secondResult.present)) {
+    valid = false;
+  }
+  if (task.response >= 0 &&
+      (task.response != status || (status == 0 && valid &&
+                                   (task.firstResult.count != firstResult.count ||
+                                    task.firstResult.netId != firstResult.netId ||
+                                    task.secondResult.count != secondResult.count ||
+                                    task.secondResult.netId != secondResult.netId)))) {
+    valid = false;
+  }
+  task.response = valid ? status : 255;
+  task.firstResult = firstResult;
+  task.secondResult = secondResult;
+  diagLog(kTag, "response req=%d status=%d valid=%d first=%d/%d second=%d/%d",
+          task.request, task.response, valid ? 1 : 0, firstResult.count,
+          firstResult.netId, secondResult.count, secondResult.netId);
+}
+
+bool suppressIncomingResponse(void *packet) {
+  if (!packet) return false;
+  auto *bytes = static_cast<unsigned char *>(packet);
+  uintptr_t begin = 0;
+  uintptr_t end = 0;
+  std::memcpy(&begin, bytes + 0x30, sizeof(begin));
+  std::memcpy(&end, bytes + 0x38, sizeof(end));
+  if (!begin || begin == end || !spanValid(begin, end, 0x30, 128)) {
+    return false;
+  }
+  const int64_t now = nowMs();
+  bool allOwned = true;
+  bool foundOwned = false;
+  for (uintptr_t entry = begin; entry < end; entry += 0x30) {
+    unsigned char data[0x30]{};
+    if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
+    const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
+    const bool current = g_pending.active && g_pending.submitted &&
+                         request == g_pending.request;
+    const bool retired = isRetired(request, now);
+    if (!current && !retired) {
+      allOwned = false;
+      continue;
+    }
+    foundOwned = true;
+    if (!current) continue;
+    applyResponseEntry(data, now);
+  }
+  return foundOwned && allOwned;
+}
+
+bool submitPendingRequestLocked() {
+  if (!g_pending.active || g_pending.submitted) return false;
+  auto &task = g_pending;
+  void *first = task.kind == Pending::On
+                    ? itemAt(task.inventory, task.sourceSlot)
+                    : const_cast<void *>(offhandItem(task.player));
+  void *second = task.kind == Pending::On
+                     ? const_cast<void *>(offhandItem(task.player))
+                     : itemAt(task.inventory, task.sourceSlot);
+  if (!first || !second) {
+    diagLog(kTag, "submit: missing slot first=%p second=%p", first, second);
+    return false;
+  }
+  if (!sameStackContent(first, task.firstBefore.data()) ||
+      !sameStackContent(second, task.secondBefore.data())) {
+    diagLog(kTag, "submit: local stacks changed while opening");
+    return false;
+  }
+  int32_t firstId = 0;
+  int32_t secondId = 0;
+  if (!serverStackId(first, firstId) || !serverStackId(second, secondId)) {
+    diagLog(kTag, "submit: stacks are not server-authoritative");
+    return false;
+  }
+  ItemStackRequestSlotInfo src{};
+  ItemStackRequestSlotInfo dst{};
+  if (!fillSlotInfo(src, task.firstContainer, task.firstRequestSlot, first) ||
+      !fillSlotInfo(dst, task.secondContainer, task.secondRequestSlot,
+                    second)) {
+    diagLog(kTag, "submit: slot info read failed");
+    return false;
+  }
+
+  void *action = nullptr;
+  reinterpret_cast<MakeSwapActionFn>(
+      g_session.base + kMakeSwapAction)(&action, &src, &dst);
+  if (!action) {
+    diagLog(kTag, "submit: action allocation failed");
+    return false;
+  }
+  auto *actionBytes = static_cast<unsigned char *>(action);
+  actionBytes[0x58] = 2;
+
+  auto *data = static_cast<unsigned char *>(std::malloc(0x48));
+  void *packet = nullptr;
+  bool sent = false;
+  if (data && g_session.sender) {
+    std::memset(data, 0, 0x48);
+    *reinterpret_cast<uintptr_t *>(data) = kRequestDataVtable;
+    *reinterpret_cast<int32_t *>(data + 0x08) = task.request;
+    *reinterpret_cast<int32_t *>(data + 0x40) = -1;
+    *reinterpret_cast<void **>(data + 0x10) = action;
+    *reinterpret_cast<void **>(data + 0x18) = actionBytes + 0x60;
+    *reinterpret_cast<void **>(data + 0x20) = actionBytes + 0x60;
+    packet = createRawPacket(g_session.base, kItemStackRequestCtor,
+                             kItemStackRequestSize);
+    if (packet) {
+      auto *bytes = static_cast<unsigned char *>(packet);
+      *reinterpret_cast<void **>(bytes + 0x30) = data;
+      *reinterpret_cast<void **>(bytes + 0x38) = data + 0x48;
+      *reinterpret_cast<void **>(bytes + 0x40) = data + 0x48;
+      *reinterpret_cast<int32_t *>(bytes + 0x48) = 5;
+      sent = sendToServer(g_session.sender, packet);
+    }
+  }
+  std::free(packet);
+  std::free(data);
+  std::free(action);
+  if (!sent) {
+    diagLog(kTag, "submit: send failed req=%d", task.request);
+    return false;
+  }
+  task.submitted = true;
+  task.submittedAt = nowMs();
+  diagLog(kTag,
+          "submit: req=%d first=%u/%u id=%d second=%u/%u id=%d sent=%d",
+          task.request, task.firstContainer, task.firstRequestSlot, firstId,
+          task.secondContainer, task.secondRequestSlot, secondId,
+          sent ? 1 : 0);
+  return true;
+}
+
+void finishPendingLocked(const char *reason) {
+  auto &task = g_pending;
+  bool accepted = false;
+  const bool timedOut =
+      task.submitted
+          ? (nowMs() - task.submittedAt >= kResponseTimeoutMs &&
+             task.response < 0)
+          : false;
+  if (task.response == 0 && task.firstResult.present &&
+      task.secondResult.present) {
+    const int expectedFirst = task.secondCount;
+    const int expectedSecond = task.firstCount;
+    accepted = task.firstResult.count == expectedFirst &&
+               task.secondResult.count == expectedSecond;
+  }
+  void *first = task.kind == Pending::On
+                    ? itemAt(task.inventory, task.sourceSlot)
+                    : const_cast<void *>(offhandItem(task.player));
+  void *second = task.kind == Pending::On
+                     ? const_cast<void *>(offhandItem(task.player))
+                     : itemAt(task.inventory, task.sourceSlot);
+  if (accepted && first && second &&
+      !sameStackContent(first, task.firstBefore.data())) {
+    accepted = false;
+  }
+  if (accepted && first && second &&
+      !sameStackContent(second, task.secondBefore.data())) {
+    accepted = false;
+  }
+  if (accepted && first && second && rawSwapStacks(first, second)) {
+    setServerStack(first, task.firstResult);
+    setServerStack(second, task.secondResult);
+  } else {
+    accepted = false;
+  }
+
+  if (task.kind == Pending::On) {
+    if (accepted) {
+      g_originalSlot.store(task.sourceSlot, std::memory_order_relaxed);
+      g_lastResult.store(1, std::memory_order_relaxed);
+      g_status.store(2, std::memory_order_relaxed);
+      g_armed.store(true, std::memory_order_relaxed);
+    } else {
+      g_lastResult.store(0, std::memory_order_relaxed);
+      g_status.store(0, std::memory_order_relaxed);
+      g_armed.store(false, std::memory_order_relaxed);
+      g_originalSlot.store(-1, std::memory_order_relaxed);
+    }
+  } else if (accepted) {
+    g_originalSlot.store(-1, std::memory_order_relaxed);
+    g_lastResult.store(2, std::memory_order_relaxed);
+    g_status.store(0, std::memory_order_relaxed);
+    g_armed.store(false, std::memory_order_relaxed);
+  } else {
+    g_lastResult.store(0, std::memory_order_relaxed);
+  }
+
+  diagLog(kTag, "finish kind=%d accepted=%d response=%d timeout=%d reason=%s",
+          static_cast<int>(task.kind), accepted ? 1 : 0, task.response,
+          timedOut ? 1 : 0, reason);
+  if (task.ownsScreen || g_session.open) releaseSessionLocked();
+  if (task.submitted) retireRequest(task.request, nowMs());
+  g_pending = PendingSwap{};
+}
+
+void advanceHiddenSession() {
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  const int64_t now = nowMs();
+  if (g_session.closeAckPending) {
+    g_session.closeAckPending = false;
+    g_session.lateUntil = now + kLateWindowMs;
+    if (g_session.sender && g_session.base) {
+      g_closeReplies.push_back(now + kCloseReplyWindowMs);
+      while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
+      closeHiddenInventory(g_session.base, g_session.sender);
+    }
+  }
+  if (!g_pending.active) {
+    if (g_session.open &&
+        (now - g_session.touched >= kIdleCloseMs ||
+         g_session.player != ClientBridge::instance().getLocalPlayer())) {
+      releaseSessionLocked();
+      g_session = InventorySession{};
+    }
+    return;
+  }
+  auto &task = g_pending;
+  if (task.player != ClientBridge::instance().getLocalPlayer() ||
+      !task.inventory) {
+    diagLog(kTag, "pending world/player changed");
+    cancelPendingLocked();
+    task.response = 255;
+  }
+  if (!task.submitted && task.response < 0) {
+    if (!task.openAcknowledged) {
+      if (now - task.started < kOpenAckTimeoutMs) return;
+      diagLog(kTag, "open ack timeout");
+      task.response = 255;
+    } else {
+      void *first = task.kind == Pending::On
+                        ? itemAt(task.inventory, task.sourceSlot)
+                        : const_cast<void *>(offhandItem(task.player));
+      void *second = task.kind == Pending::On
+                         ? const_cast<void *>(offhandItem(task.player))
+                         : itemAt(task.inventory, task.sourceSlot);
+      if (!first || !second ||
+          !sameStackContent(first, task.firstBefore.data()) ||
+          !sameStackContent(second, task.secondBefore.data())) {
+        task.response = 255;
+      } else {
+        int32_t id = 0;
+        if (!serverStackId(first, id) || !serverStackId(second, id)) {
+          if (now - task.started < kServerIdTimeoutMs) return;
+          task.response = 255;
+        } else if (!submitPendingRequestLocked()) {
+          task.response = 255;
+        }
+      }
+    }
+    if (task.response < 0) return;
+  }
+  if (task.response < 0) {
+    const int64_t started =
+        task.submitted ? task.submittedAt : task.started;
+    if (now - started < kResponseTimeoutMs) return;
+    task.response = 255;
+  }
+  finishPendingLocked("terminal");
+}
+
+bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
+  if (!player || inventorySlot < 0 ||
+      inventorySlot >= static_cast<int>(kMaxSlots)) {
+    return false;
+  }
+  if (g_pending.active || g_session.open || g_session.closeAckPending ||
+      nowMs() < g_session.lateUntil) {
+    return false;
+  }
+  void *inventory = playerInventory(player);
+  if (!inventory) return false;
+  void *first = kind == Pending::On ? itemAt(inventory, inventorySlot)
+                                    : const_cast<void *>(offhandItem(player));
+  void *second = kind == Pending::On
+                     ? const_cast<void *>(offhandItem(player))
+                     : itemAt(inventory, inventorySlot);
+  if (!first || !second) return false;
+  if (isEmptyStack(first) && isEmptyStack(second)) return false;
   void *client = ClientBridge::instance().getClientInstance();
   uintptr_t playerVtable = 0;
   if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
@@ -595,220 +1175,55 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   const uintptr_t base = aimbot::mem::gameBase(
       reinterpret_cast<const void *>(playerVtable));
   if (!base) return false;
-  if (g_hidden.active) {
-    diagLog(kTag, "server path: hidden session already active");
-    return false;
-  }
   void *sender = findPacketSender(client, base);
-  if (!sender) {
-    diagLog(kTag, "server path: packet sender unavailable");
+  if (!sender) return false;
+
+  PendingSwap task{};
+  task.active = true;
+  task.kind = kind;
+  task.player = player;
+  task.inventory = inventory;
+  task.sourceSlot = inventorySlot;
+  task.ownsScreen = true;
+  task.request = g_nextRequest;
+  g_nextRequest -= 2;
+  if (g_nextRequest < -1000000000) g_nextRequest = -1000001;
+  if (kind == Pending::On) {
+    task.firstContainer = 12;
+    task.firstRequestSlot = static_cast<uint8_t>(inventorySlot);
+    task.secondContainer = kContainerOffhand;
+    task.secondRequestSlot = kOffhandRequestSlot;
+  } else {
+    task.firstContainer = kContainerOffhand;
+    task.firstRequestSlot = kOffhandRequestSlot;
+    task.secondContainer = 12;
+    task.secondRequestSlot = static_cast<uint8_t>(inventorySlot);
+  }
+  if (!snapshotStack(first, task.firstBefore) ||
+      !snapshotStack(second, task.secondBefore)) {
     return false;
   }
-  // ItemStackRequest is only accepted while the server thinks a container is
-  // open. The vanilla client sends PlayerAction(OpenInventory) for that.
-  if (!openHiddenInventory(player, base, sender)) return false;
-  const auto abortHidden = [&]() {
-    closeHiddenInventory(base, sender);
+  task.firstCount = stackCount(first);
+  task.secondCount = stackCount(second);
+  task.started = nowMs();
+
+  g_pending = task;
+  g_session.player = player;
+  g_session.sender = sender;
+  g_session.base = base;
+  g_session.open = true;
+  g_session.acknowledged = false;
+  g_session.closeAckPending = false;
+  g_session.lateUntil = 0;
+  g_session.touched = task.started;
+  if (!openHiddenInventory(player, base, sender)) {
+    g_session = InventorySession{};
+    g_pending = PendingSwap{};
     return false;
-  };
-
-  const uintptr_t vtable = base + kRequestBuilderVtable;
-  void *builder = findRequestBuilder(player, vtable);
-  if (!builder) builder = findRequestBuilder(client, vtable);
-  if (!builder) {
-    diagLog(kTag, "server path: request builder not found (player=%p client=%p)",
-            player, client);
-    return abortHidden();
   }
-
-  uintptr_t netManager = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x10, netManager);
-  if (!aimbot::mem::isPlausiblePointer(netManager)) {
-    diagLog(kTag, "server path: invalid builder=%p net=%p", builder,
-            reinterpret_cast<void *>(netManager));
-    return abortHidden();
-  }
-
-  int32_t sourceTag = -1;
-  int32_t sourceId = 0;
-  int32_t destTag = -1;
-  int32_t destId = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(sourceStack) + kItemStackNetIdTag,
-                    sourceTag);
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(sourceStack) + kItemStackNetIdValue,
-                    sourceId);
-  if (destStack) {
-    aimbot::mem::read(reinterpret_cast<uintptr_t>(destStack) + kItemStackNetIdTag,
-                      destTag);
-    aimbot::mem::read(reinterpret_cast<uintptr_t>(destStack) + kItemStackNetIdValue,
-                      destId);
-  }
-  diagLog(kTag, "server path: ids src tag=%d id=%d dst tag=%d id=%d empty=%d",
-          sourceTag, sourceId, destTag, destId,
-          destStack ? (isEmptyStack(destStack) ? 1 : 0) : -1);
-  // tag 0 is the authoritative server stack id (value > 0 for non-empty
-  // stacks). tag 1/2 are client-side predicted ids and must never be sent.
-  if (sourceTag != 0 || sourceId <= 0) {
-    diagLog(kTag, "server path: source is not server-authoritative (tag=%d id=%d)",
-            sourceTag, sourceId);
-    return abortHidden();
-  }
-  if (destStack && !isEmptyStack(destStack) &&
-      (destTag != 0 || destId <= 0)) {
-    diagLog(kTag, "server path: destination is not server-authoritative (tag=%d id=%d)",
-            destTag, destId);
-    return abortHidden();
-  }
-
-  ItemStackRequestSlotInfo src{};
-  ItemStackRequestSlotInfo dst{};
-  if (!fillSlotInfo(src, sourceContainer, sourceSlot, sourceStack) ||
-      !fillSlotInfo(dst, destContainer, destSlot, destStack)) {
-    diagLog(kTag, "server path: slot info read failed");
-    return abortHidden();
-  }
-
-  void *action = nullptr;
-  const auto makeSwap =
-      reinterpret_cast<MakeSwapActionFn>(base + kMakeSwapAction);
-  makeSwap(&action, &src, &dst);
-  if (!action) {
-    diagLog(kTag, "server path: action allocation failed");
-    return abortHidden();
-  }
-
-  reinterpret_cast<InitRequestFn>(base + kInitRequest)(builder, 1);
-  uintptr_t requestData = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, requestData);
-  if (!aimbot::mem::isPlausiblePointer(requestData)) {
-    diagLog(kTag, "server path: init failed builder=%p data=%p", builder,
-            reinterpret_cast<void *>(requestData));
-    return abortHidden();
-  }
-  diagLog(kTag,
-          "server path: builder=%p net=%p data=%p src=%u/%u dst=%u/%u "
-          "srcId=%d dstId=%d",
-          builder, reinterpret_cast<void *>(netManager),
-          reinterpret_cast<void *>(requestData), src.container, src.slot,
-          dst.container, dst.slot, sourceId, destId);
-  reinterpret_cast<AddRequestActionFn>(base + kAddRequestAction)(builder,
-                                                                 &action);
-  if (action) {
-    diagLog(kTag, "server path: swap action rejected type=%u",
-            static_cast<unsigned>(reinterpret_cast<uint8_t *>(action)[0x58]));
-    return abortHidden();
-  }
-  diagLog(kTag, "server path: add done");
-  uintptr_t queueBefore = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueBefore);
-  diagLog(kTag, "server path: request prepared, waiting open ack queue=%p",
-          reinterpret_cast<void *>(queueBefore));
-  g_hidden.active = true;
-  g_hidden.builder = builder;
-  g_hidden.sender = sender;
-  g_hidden.base = base;
-  g_hidden.phase = 1;
-  g_hidden.phaseStart = nowMs();
-  g_hidden.started = g_hidden.phaseStart;
-  g_hidden.sourceSlot = static_cast<int>(sourceSlot);
-  g_hidden.destSlot = static_cast<int>(destSlot);
-  diagLog(kTag, "server swap queued slot=%d offhand=%d srcId=%d",
-          static_cast<int>(sourceSlot), static_cast<int>(destSlot), sourceId);
+  diagLog(kTag, "pending swap kind=%d slot=%d req=%d", static_cast<int>(kind),
+          inventorySlot, task.request);
   return true;
-}
-
-bool legacySwapStacks(void *player, int inventorySlot,
-                      const void *inventoryStack, const void *offhandStack,
-                      bool expectOffhandTotem) {
-  if (!player || inventorySlot < 0 || !inventoryStack || !offhandStack) {
-    return false;
-  }
-  uintptr_t playerVtable = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
-    return false;
-  }
-  const uintptr_t base = aimbot::mem::gameBase(
-      reinterpret_cast<const void *>(playerVtable));
-  if (!base) return false;
-  const uintptr_t setItem = virtualFunction(player, kPlayerSetItemVtableIndex);
-  const uintptr_t setOffhand =
-      virtualFunction(player, kSetOffhandSlotVtableIndex);
-  if (!setItem || !setOffhand) {
-    diagLog(kTag, "legacy path: missing setters setItem=%p offhand=%p",
-            reinterpret_cast<void *>(setItem),
-            reinterpret_cast<void *>(setOffhand));
-    return false;
-  }
-
-  alignas(16) unsigned char inventoryCopy[kItemStackSize]{};
-  alignas(16) unsigned char offhandCopy[kItemStackSize]{};
-  const auto copy = reinterpret_cast<ItemStackCopyFn>(base + kItemStackCopyCtor);
-  copy(inventoryCopy, inventoryStack);
-  copy(offhandCopy, offhandStack);
-
-  diagLog(kTag, "legacy path: setItem slot=%d set=%p offhand set=%p",
-          inventorySlot, reinterpret_cast<void *>(setItem),
-          reinterpret_cast<void *>(setOffhand));
-  reinterpret_cast<SetPlayerItemFn>(setItem)(player, inventorySlot,
-                                             offhandCopy);
-  reinterpret_cast<ActorOffhandFn>(setOffhand)(player, inventoryCopy);
-  // Do not call Player::sendInventoryTransaction() here. On 1.26.60 it builds
-  // a fresh transaction through 0x108249b4 and throws std::bad_array_new_length
-  // (SIGABRT). The setters already queue real InventoryActions on player+0x9d8;
-  // the normal player tick flushes that manager.
-  diagLog(kTag, "legacy path: actions queued");
-
-  // Verify the game's own setter actually applied the change. If it silently
-  // no-op'd (e.g. player is in a state where inventory writes are blocked),
-  // the caller must fall back instead of assuming a swap happened.
-  void *inventory = playerInventory(player);
-  const bool applied = expectOffhandTotem
-                           ? isTotem(const_cast<void *>(offhandItem(player)))
-                           : isTotem(itemAt(inventory, inventorySlot));
-  if (!applied) {
-    diagLog(kTag, "legacy path: setter did not apply (slot=%d expectOffhand=%d)",
-            inventorySlot, expectOffhandTotem ? 1 : 0);
-    return false;
-  }
-  return true;
-}
-
-int sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
-  (void)offhandSlot;
-  if (!player || sourceSlot < 0) return 0;
-  void *inventory = playerInventory(player);
-  void *source = itemAt(inventory, sourceSlot);
-  void *offhand = const_cast<void *>(offhandItem(player));
-  if (!source || !offhand) return 0;
-  uint8_t container = 0;
-  uint8_t requestSlot = 0;
-  inventoryRequestSlot(sourceSlot, container, requestSlot);
-  if (sendModernSwapSlots(player, container, requestSlot, source,
-                          kContainerOffhand, kOffhandRequestSlot, offhand)) {
-    return 1;
-  }
-  if (legacySwapStacks(player, sourceSlot, source, offhand, true)) return 2;
-  return 0;
-}
-
-int sendRestoreRequest(void *player, int originalSlot, int offhandSlot) {
-  (void)offhandSlot;
-  if (!player || originalSlot < 0) return 0;
-  void *inventory = playerInventory(player);
-  void *offhand = const_cast<void *>(offhandItem(player));
-  if (!offhand) return 0;
-  void *destination = itemAt(inventory, originalSlot);
-  uint8_t container = 0;
-  uint8_t requestSlot = 0;
-  inventoryRequestSlot(originalSlot, container, requestSlot);
-  if (sendModernSwapSlots(player, kContainerOffhand, kOffhandRequestSlot,
-                          offhand, container, requestSlot, destination)) {
-    return 1;
-  }
-  if (legacySwapStacks(player, originalSlot, offhand, destination, false)) {
-    return 2;
-  }
-  return 0;
 }
 
 bool rawSwapStacks(void *a, void *b) {
@@ -839,13 +1254,145 @@ void notifyOffhand(void *player) {
 
 } // namespace
 
+extern "C" void inventoryOpenHandleDetour(void *self, void *networkIdentifier,
+                                           void *netEventCallback,
+                                           void **packet) {
+  bool drop = false;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    drop = suppressIncomingOpen(packet ? *packet : nullptr);
+  }
+  if (!drop && g_openHandlerOriginal) {
+    g_openHandlerOriginal(self, networkIdentifier, netEventCallback, packet);
+  }
+}
+
+extern "C" void inventoryCloseHandleDetour(void *self, void *networkIdentifier,
+                                            void *netEventCallback,
+                                            void **packet) {
+  bool drop = false;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    drop = suppressIncomingClose(packet ? *packet : nullptr);
+  }
+  if (!drop && g_closeHandlerOriginal) {
+    g_closeHandlerOriginal(self, networkIdentifier, netEventCallback, packet);
+  }
+}
+
+extern "C" void inventoryResponseHandleDetour(void *self,
+                                               void *networkIdentifier,
+                                               void *netEventCallback,
+                                               void **packet) {
+  bool drop = false;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    drop = suppressIncomingResponse(packet ? *packet : nullptr);
+  }
+  if (!drop && g_responseHandlerOriginal) {
+    g_responseHandlerOriginal(self, networkIdentifier, netEventCallback,
+                              packet);
+  }
+}
+
+void noteNativeOutgoing(void *packet) {
+  if (!packet) return;
+  uintptr_t vtable = 0;
+  uintptr_t getId = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(packet), vtable) ||
+      !aimbot::mem::read(vtable + 2 * sizeof(uintptr_t), getId) ||
+      !aimbot::mem::isGameAddress(reinterpret_cast<void *>(getId))) {
+    return;
+  }
+  const int id = reinterpret_cast<GetPacketIdFn>(getId)(packet);
+  uint8_t action = 0;
+  if (id == 0x21) {
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x4c, action);
+    if (action != kPlayerActionOpenInventory) return;
+  } else if (id != 0x2f) {
+    return;
+  }
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  const bool owned = g_session.open || g_session.closeAckPending ||
+                     nowMs() < g_session.lateUntil;
+  if (!owned) return;
+  diagLog(kTag, "native screen packet id=0x%x released hidden session", id);
+  if (id == 0x21 && g_session.open) releaseSessionLocked();
+  if (g_pending.active && !g_pending.submitted) g_pending.response = 255;
+  if (g_pending.active) {
+    g_pending.cancelled = true;
+    g_pending.ownsScreen = false;
+  }
+  g_session = InventorySession{};
+}
+
+extern "C" void inventorySendDetour(void *self, void *packet) {
+  if (!g_ownPacket) noteNativeOutgoing(packet);
+  if (g_sendOriginal) g_sendOriginal(self, packet);
+}
+
+extern "C" void inventorySendToDetour(void *self, void *packet) {
+  if (!g_ownPacket) noteNativeOutgoing(packet);
+  if (g_sendToOriginal) g_sendToOriginal(self, packet);
+}
+
+void InventorySwap::installPacketHooks(uintptr_t libStart) {
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  if (g_hooksInstalled) return;
+  if (!libStart || !aimbot::mem::isGameAddress(
+                       reinterpret_cast<void *>(libStart + kContainerOpenHandle))) {
+    diagLog(kTag, "packet hooks: invalid base %p",
+            reinterpret_cast<void *>(libStart));
+    return;
+  }
+  uint32_t prologue = 0;
+  aimbot::mem::read(libStart + kContainerOpenHandle, prologue);
+  if (prologue != 0xf9400048u) {
+    diagLog(kTag, "packet hooks: open prologue mismatch 0x%08x", prologue);
+    return;
+  }
+  bool allOk = true;
+  const auto install = [&](uintptr_t offset, void *detour, void **original,
+                           const char *name) {
+    const int result =
+        pl::memory::hook(reinterpret_cast<void *>(libStart + offset), detour,
+                         original);
+    diagLog(kTag, "hook %s target=%p result=%d", name,
+            reinterpret_cast<void *>(libStart + offset), result);
+    if (result != 0) allOk = false;
+  };
+  install(kContainerOpenHandle, reinterpret_cast<void *>(&inventoryOpenHandleDetour),
+          reinterpret_cast<void **>(&g_openHandlerOriginal), "open");
+  install(kContainerCloseHandle, reinterpret_cast<void *>(&inventoryCloseHandleDetour),
+          reinterpret_cast<void **>(&g_closeHandlerOriginal), "close");
+  install(kItemStackResponseHandle,
+          reinterpret_cast<void *>(&inventoryResponseHandleDetour),
+          reinterpret_cast<void **>(&g_responseHandlerOriginal), "response");
+  install(kLoopbackSend, reinterpret_cast<void *>(&inventorySendDetour),
+          reinterpret_cast<void **>(&g_sendOriginal), "send");
+  install(kLoopbackSendTo, reinterpret_cast<void *>(&inventorySendToDetour),
+          reinterpret_cast<void **>(&g_sendToOriginal), "sendTo");
+  g_hooksInstalled = allOk;
+  g_hooksReady = allOk;
+  diagLog(kTag, "packet hooks installed=%d", allOk ? 1 : 0);
+}
+
 InventorySwap &InventorySwap::instance() {
   static InventorySwap instance;
   return instance;
 }
 
 void InventorySwap::reset() {
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
   g_action.store(static_cast<int>(Pending::None), std::memory_order_relaxed);
+  if (g_pending.active && g_pending.submitted) {
+    retireRequest(g_pending.request, nowMs());
+  }
+  if (g_pending.active) cancelPendingLocked();
+  if (g_session.open || g_session.closeAckPending) releaseSessionLocked();
+  g_session = InventorySession{};
+  g_pending = PendingSwap{};
+  g_closeReplies.clear();
   g_lastResult.store(0, std::memory_order_relaxed);
   g_status.store(0, std::memory_order_relaxed);
   g_originalSlot.store(-1, std::memory_order_relaxed);
@@ -863,10 +1410,11 @@ void InventorySwap::request(bool enabled) {
 
 void InventorySwap::update() {
   advanceHiddenSession();
-  // A requested action waits until the previous hidden session has flushed
-  // its request and closed, otherwise two container sessions overlap and the
-  // server rejects both.
-  if (g_hidden.active) return;
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  if (g_pending.active || g_session.open || g_session.closeAckPending ||
+      nowMs() < g_session.lateUntil) {
+    return;
+  }
   const Pending pending = static_cast<Pending>(g_action.exchange(
       static_cast<int>(Pending::None), std::memory_order_acq_rel));
   if (pending == Pending::None) return;
@@ -883,7 +1431,6 @@ void InventorySwap::update() {
     setError(-2);
     return;
   }
-
   const void *hand = offhandItem(player);
   if (!hand) {
     setError(-2);
@@ -896,12 +1443,9 @@ void InventorySwap::update() {
         const int empty = findEmptySlot(inventory, -1);
         if (empty >= 0) g_originalSlot.store(empty, std::memory_order_relaxed);
       }
-      g_lastResult.store(1, std::memory_order_relaxed);
-      g_status.store(2, std::memory_order_relaxed);
-      g_armed.store(true, std::memory_order_relaxed);
+      setEquipped(g_originalSlot.load(std::memory_order_relaxed));
       return;
     }
-
     int source = -1;
     for (int slot = 0; slot < static_cast<int>(kMaxSlots); ++slot) {
       if (isTotem(itemAt(inventory, slot))) {
@@ -914,29 +1458,10 @@ void InventorySwap::update() {
       setError(-1);
       return;
     }
-    void *sourceItem = itemAt(inventory, source);
-    if (!sourceItem) {
+    if (!beginPendingSwap(player, source, Pending::On)) {
+      diagLog(kTag, "begin swap on failed slot=%d", source);
       setError(-2);
-      return;
     }
-    const int serverSynced =
-        sendSwapRequest(player, source, offhandSlotIndex(player));
-    // Legacy setters already moved both stacks locally; only the modern path
-    // needs the raw-copy fallback. 0 means neither path worked.
-    if (serverSynced != 2 &&
-        !rawSwapStacks(const_cast<void *>(hand), sourceItem)) {
-      diagLog(kTag, "raw swap on failed hand=%p source=%p", hand, sourceItem);
-      setError(-2);
-      return;
-    }
-    if (serverSynced == 0) notifyOffhand(player);
-    // Remember the slot the totem came from so disabling swaps the offhand
-    // item back into the same slot instead of dumping the totem in the first
-    // empty slot and stranding e.g. a shield in the hotbar.
-    g_originalSlot.store(source, std::memory_order_relaxed);
-    setEquipped(source);
-    diagLog(kTag, "equipped totem from slot %d (server=%d)", source,
-            serverSynced);
     return;
   }
 
@@ -948,48 +1473,15 @@ void InventorySwap::update() {
     g_armed.store(false, std::memory_order_relaxed);
     return;
   }
-
+  if (original < 0) original = findEmptySlot(inventory, -1);
   if (original < 0) {
-    const int empty = findEmptySlot(inventory, -1);
-    void *target = empty >= 0 ? itemAt(inventory, empty) : nullptr;
-    if (!target) {
-      setError(-2);
-      return;
-    }
-    const int restored =
-        sendRestoreRequest(player, empty, offhandSlotIndex(player));
-    if (restored != 2 &&
-        !rawSwapStacks(const_cast<void *>(hand), target)) {
-      setError(-2);
-      return;
-    }
-    if (restored == 0) notifyOffhand(player);
-    g_originalSlot.store(-1, std::memory_order_relaxed);
-    g_lastResult.store(2, std::memory_order_relaxed);
-    g_status.store(0, std::memory_order_relaxed);
-    g_armed.store(false, std::memory_order_relaxed);
-    return;
-  }
-
-  void *returnedItem = itemAt(inventory, original);
-  if (!returnedItem) {
     setError(-2);
     return;
   }
-  const int serverSynced =
-      sendRestoreRequest(player, original, offhandSlotIndex(player));
-  if (serverSynced != 2 &&
-      !rawSwapStacks(const_cast<void *>(hand), returnedItem)) {
+  if (!beginPendingSwap(player, original, Pending::Off)) {
+    diagLog(kTag, "begin swap off failed slot=%d", original);
     setError(-2);
-    return;
   }
-  if (serverSynced == 0) notifyOffhand(player);
-  diagLog(kTag, "server restore=%d", serverSynced);
-  g_originalSlot.store(-1, std::memory_order_relaxed);
-  g_lastResult.store(2, std::memory_order_relaxed);
-  g_status.store(0, std::memory_order_relaxed);
-  g_armed.store(false, std::memory_order_relaxed);
-  diagLog(kTag, "raw restored offhand; totem returned to slot %d", original);
 }
 
 int InventorySwap::status() const {
