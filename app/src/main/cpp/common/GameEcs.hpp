@@ -17,6 +17,8 @@ constexpr uintptr_t kEntityContextEntity = 0x10;
 bool registryForActor(void *actor, void **registry, uint32_t *entity);
 
 bool hasOnGround(void *actor);
+// ActorRuntimeID from RuntimeIDComponent. Needed by hidden inventory open.
+bool runtimeId(void *actor, int64_t &out);
 // Metadata presence: real players always carry movement, attributes and
 // equipment components; server-side NPC/bot placeholders often do not.
 bool hasMoveInputComponent(void *actor);

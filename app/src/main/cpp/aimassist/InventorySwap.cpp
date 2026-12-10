@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <cstring>
 
@@ -29,6 +30,13 @@ constexpr size_t kItemGetDescriptionIdVtableIndex = 5;
 // libminecraftpe, so we locate the live builder by pointer scan instead of
 // hardcoding another object-graph offset.
 constexpr uintptr_t kRequestBuilderVtable = 0x13d21C98;
+constexpr uintptr_t kLoopbackPacketSenderVtable = 0x13B3AC00;
+constexpr size_t kSendToServerVtableIndex = 5;
+constexpr uintptr_t kPlayerActionCtor = 0xDA9CBC4;
+constexpr size_t kPlayerActionSize = 0x80;
+constexpr uintptr_t kContainerCloseCtor = 0xC761048;
+constexpr size_t kContainerCloseSize = 0x68;
+constexpr uint8_t kPlayerActionOpenInventory = 6;
 constexpr uintptr_t kMakeSwapAction = 0x10134D28;
 constexpr uintptr_t kInitRequest = 0x1008E788;
 constexpr uintptr_t kAddRequestAction = 0x1008FA6C;
@@ -126,6 +134,9 @@ bool inventoryItems(void *inventory, uintptr_t &begin, uintptr_t &end);
 void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable);
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack);
+void *findPacketSender(void *client, uintptr_t base);
+bool openHiddenInventory(void *player, uintptr_t base, void *sender);
+bool closeHiddenInventory(uintptr_t base, void *sender);
 void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
   // BDS/1.26 uses CombinedHotbarAndInventory for the whole 0..35 player
   // inventory, exactly like the vanilla container UI path.
@@ -342,6 +353,144 @@ void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable) {
   return nullptr;
 }
 
+using SendToServerFn = void (*)(void *, void *);
+using PacketCtorFn = void (*)(void *);
+
+bool objectHasVtable(uintptr_t object, uintptr_t expectedVtable) {
+  uintptr_t vtable = 0;
+  return object &&
+         aimbot::mem::read(object, vtable) &&
+         vtable == expectedVtable;
+}
+
+void *findPacketSender(void *client, uintptr_t base) {
+  if (!client || !base) return nullptr;
+  const uintptr_t expected = base + kLoopbackPacketSenderVtable;
+  const uintptr_t root = reinterpret_cast<uintptr_t>(client);
+
+  // ClientInstance::mPacketSender was +0x1D0 on the Windows build. Keep the
+  // neighbouring network fields as fast paths before falling back to a scan.
+  constexpr uintptr_t kDirectOffsets[] = {
+      0x1D0, 0x1D8, 0x1E0, 0x1E8, 0x1F0, 0x200, 0x208, 0x98, 0xA8, 0xB0};
+  for (uintptr_t offset : kDirectOffsets) {
+    uintptr_t candidate = 0;
+    if (readPointer(root + offset, candidate) &&
+        objectHasVtable(candidate, expected)) {
+      diagLog(kTag, "packet sender at client+0x%zx = %p", offset,
+              reinterpret_cast<void *>(candidate));
+      return reinterpret_cast<void *>(candidate);
+    }
+    uintptr_t nested = 0;
+    if (readPointer(root + offset, nested)) {
+      for (uintptr_t inner : kDirectOffsets) {
+        uintptr_t child = 0;
+        if (readPointer(nested + inner, child) &&
+            objectHasVtable(child, expected)) {
+          diagLog(kTag, "packet sender at [client+0x%zx]+0x%zx = %p", offset,
+                  inner, reinterpret_cast<void *>(child));
+          return reinterpret_cast<void *>(child);
+        }
+      }
+    }
+  }
+
+  // Direct fields of ClientInstance.
+  for (uintptr_t offset = 0; offset < 0x2000; offset += sizeof(uintptr_t)) {
+    uintptr_t candidate = 0;
+    if (!readPointer(root + offset, candidate)) continue;
+    if (objectHasVtable(candidate, expected)) {
+      diagLog(kTag, "packet sender scan client+0x%zx = %p", offset,
+              reinterpret_cast<void *>(candidate));
+      return reinterpret_cast<void *>(candidate);
+    }
+  }
+
+  // One nested level: ClientInstance holds Level/NetworkSystem, which owns the
+  // sender. Limit the number of children so the scan stays bounded.
+  int children = 0;
+  for (uintptr_t offset = 0; offset < 0x2000 && children < 64;
+       offset += sizeof(uintptr_t)) {
+    uintptr_t candidate = 0;
+    if (!readPointer(root + offset, candidate)) continue;
+    if (aimbot::mem::isGameAddress(reinterpret_cast<void *>(candidate))) {
+      continue;
+    }
+    ++children;
+    for (uintptr_t inner = 0; inner < 0x300; inner += sizeof(uintptr_t)) {
+      uintptr_t child = 0;
+      if (readPointer(candidate + inner, child) &&
+          objectHasVtable(child, expected)) {
+        diagLog(kTag, "packet sender nested [client+0x%zx]+0x%zx = %p", offset,
+                inner, reinterpret_cast<void *>(child));
+        return reinterpret_cast<void *>(child);
+      }
+    }
+  }
+  diagLog(kTag, "packet sender not found (client=%p expectedVt=%p)", client,
+          reinterpret_cast<void *>(expected));
+  return nullptr;
+}
+
+bool sendToServer(void *sender, void *packet) {
+  if (!sender || !packet) return false;
+  uintptr_t vtable = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(sender), vtable)) {
+    return false;
+  }
+  uintptr_t fn = 0;
+  if (!aimbot::mem::read(vtable + kSendToServerVtableIndex * sizeof(uintptr_t),
+                         fn) ||
+      !aimbot::mem::isGameAddress(reinterpret_cast<void *>(fn))) {
+    diagLog(kTag, "sendToServer: invalid slot sender=%p vt=%p fn=%p", sender,
+            reinterpret_cast<void *>(vtable), reinterpret_cast<void *>(fn));
+    return false;
+  }
+  reinterpret_cast<SendToServerFn>(fn)(sender, packet);
+  return true;
+}
+
+void *createRawPacket(uintptr_t base, uintptr_t ctor, size_t size) {
+  void *packet = std::malloc(size);
+  if (!packet) return nullptr;
+  std::memset(packet, 0, size);
+  reinterpret_cast<PacketCtorFn>(base + ctor)(packet);
+  return packet;
+}
+
+bool openHiddenInventory(void *player, uintptr_t base, void *sender) {
+  if (!player || !base || !sender) return false;
+  int64_t runtime = 0;
+  if (!gameecs::runtimeId(player, runtime) || runtime <= 0) {
+    diagLog(kTag, "hidden open: runtime id unavailable");
+    return false;
+  }
+  void *packet = createRawPacket(base, kPlayerActionCtor, kPlayerActionSize);
+  if (!packet) return false;
+  *reinterpret_cast<uint8_t *>(static_cast<char *>(packet) + 0x30) =
+      kPlayerActionOpenInventory;
+  *reinterpret_cast<int64_t *>(static_cast<char *>(packet) + 0x38) = runtime;
+  const bool sent = sendToServer(sender, packet);
+  std::free(packet);
+  diagLog(kTag, "hidden open runtime=%lld sent=%d sender=%p",
+          static_cast<long long>(runtime), sent ? 1 : 0, sender);
+  return sent;
+}
+
+bool closeHiddenInventory(uintptr_t base, void *sender) {
+  if (!base || !sender) return false;
+  void *packet = createRawPacket(base, kContainerCloseCtor,
+                                 kContainerCloseSize);
+  if (!packet) return false;
+  auto *bytes = static_cast<uint8_t *>(packet);
+  bytes[0x2c] = 0;    // container id: inventory
+  bytes[0x2d] = 0xff; // container type / server-initiated sentinel
+  bytes[0x2e] = 0;
+  const bool sent = sendToServer(sender, packet);
+  std::free(packet);
+  diagLog(kTag, "hidden close sent=%d sender=%p", sent ? 1 : 0, sender);
+  return sent;
+}
+
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack) {
   std::memset(&out, 0, sizeof(out));
@@ -368,6 +517,11 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   const uintptr_t base = aimbot::mem::gameBase(
       reinterpret_cast<const void *>(playerVtable));
   if (!base) return false;
+  void *sender = findPacketSender(client, base);
+  // ItemStackRequest is only accepted while the server thinks a container is
+  // open. The vanilla client sends PlayerAction(OpenInventory) for that.
+  if (sender) openHiddenInventory(player, base, sender);
+
   const uintptr_t vtable = base + kRequestBuilderVtable;
   void *builder = findRequestBuilder(player, vtable);
   if (!builder) builder = findRequestBuilder(client, vtable);
@@ -487,6 +641,7 @@ bool sendModernSwapSlots(void *player, uint8_t sourceContainer,
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x68, queueAfterFlush);
   diagLog(kTag, "server path: flush done queue=%p",
           reinterpret_cast<void *>(queueAfterFlush));
+  if (sender) closeHiddenInventory(base, sender);
   diagLog(kTag, "server swap request slot=%d offhand=%d srcId=%d",
           static_cast<int>(sourceSlot), static_cast<int>(destSlot), sourceId);
   return true;
