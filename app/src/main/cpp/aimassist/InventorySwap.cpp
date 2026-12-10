@@ -30,16 +30,16 @@ constexpr size_t kItemGetDescriptionIdVtableIndex = 5;
 // hardcoding another object-graph offset.
 constexpr uintptr_t kRequestBuilderVtable = 0x13d21C98;
 constexpr uintptr_t kMakeSwapAction = 0x10134D28;
-constexpr uintptr_t kBeginRequest = 0x1008F980;
 constexpr uintptr_t kInitRequest = 0x1008E788;
 constexpr uintptr_t kAddRequestAction = 0x1008FA6C;
 constexpr uintptr_t kTakeRequest = 0x1008E948;
 constexpr uintptr_t kFlushRequests = 0x1008F834;
-constexpr uintptr_t kEndRequest = 0x1008F9F8;
 constexpr uintptr_t kItemStackNetId = 0x80;
 constexpr uintptr_t kItemStackNetIdTag = 0x90;
-constexpr uint8_t kContainerCombinedHotbarAndInventory = 12;
+constexpr uint8_t kContainerHotbar = 28;
+constexpr uint8_t kContainerInventory = 29;
 constexpr uint8_t kContainerOffhand = 34;
+constexpr uint8_t kOffhandRequestSlot = 1;
 
 struct ItemStackNetIdVariant {
   uint8_t bytes[0x18];
@@ -117,7 +117,16 @@ bool inventoryItems(void *inventory, uintptr_t &begin, uintptr_t &end);
 void *findRequestBuilder(void *root, uintptr_t requestBuilderVtable);
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack);
+void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
+  container = slot < 9 ? kContainerHotbar : kContainerInventory;
+  requestSlot = static_cast<uint8_t>(slot);
+}
+bool sendSwapRequestSlots(void *player, uint8_t sourceContainer,
+                          uint8_t sourceSlot, const void *sourceStack,
+                          uint8_t destContainer, uint8_t destSlot,
+                          const void *destStack);
 bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot);
+bool sendRestoreRequest(void *player, int originalSlot, int offhandSlot);
 
 bool isEmptyStack(const void *stack) {
   if (!stack) return true;
@@ -322,13 +331,16 @@ bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot
   std::memset(&out, 0, sizeof(out));
   out.container = container;
   out.slot = slot;
-  if (!stack) return false;
+  if (!stack) return true;
   return aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
                            out.netId.bytes, sizeof(out.netId.bytes));
 }
 
-bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
-  if (!player || sourceSlot < 0) return false;
+bool sendSwapRequestSlots(void *player, uint8_t sourceContainer,
+                          uint8_t sourceSlot, const void *sourceStack,
+                          uint8_t destContainer, uint8_t destSlot,
+                          const void *destStack) {
+  if (!player || !sourceStack) return false;
   void *client = ClientBridge::instance().getClientInstance();
   uintptr_t playerVtable = 0;
   if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
@@ -354,16 +366,11 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
     return false;
   }
 
-  void *inventory = playerInventory(player);
-  void *source = itemAt(inventory, sourceSlot);
-  void *offhand = const_cast<void *>(offhandItem(player));
-  if (!source || !offhand) return false;
-
   uint32_t sourceNetId = 0;
   int32_t sourceTag = -1;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(source) + kItemStackNetId,
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(sourceStack) + kItemStackNetId,
                     sourceNetId);
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(source) + kItemStackNetIdTag,
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(sourceStack) + kItemStackNetIdTag,
                     sourceTag);
   if (sourceTag < 0 || (sourceTag == 0 && sourceNetId == 0)) {
     diagLog(kTag, "server path: source has no server net id (tag=%d id=%u)",
@@ -373,10 +380,8 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
 
   ItemStackRequestSlotInfo src{};
   ItemStackRequestSlotInfo dst{};
-  if (!fillSlotInfo(src, kContainerCombinedHotbarAndInventory,
-                    static_cast<uint8_t>(sourceSlot), source) ||
-      !fillSlotInfo(dst, kContainerOffhand, static_cast<uint8_t>(offhandSlot),
-                    offhand)) {
+  if (!fillSlotInfo(src, sourceContainer, sourceSlot, sourceStack) ||
+      !fillSlotInfo(dst, destContainer, destSlot, destStack)) {
     diagLog(kTag, "server path: slot info read failed");
     return false;
   }
@@ -389,7 +394,6 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
     return false;
   }
 
-  reinterpret_cast<RequestLifecycleFn>(base + kBeginRequest)(builder);
   reinterpret_cast<InitRequestFn>(base + kInitRequest)(builder, 1);
   uintptr_t requestData = 0;
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, requestData);
@@ -415,10 +419,37 @@ bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
   reinterpret_cast<RequestLifecycleFn>(base + kTakeRequest)(builder);
   diagLog(kTag, "server path: take done");
   reinterpret_cast<RequestLifecycleFn>(base + kFlushRequests)(builder);
-  reinterpret_cast<RequestLifecycleFn>(base + kEndRequest)(builder);
-  diagLog(kTag, "server swap request slot=%d offhand=%d netId=%u", sourceSlot,
-          offhandSlot, sourceNetId);
+  diagLog(kTag, "server swap request slot=%d offhand=%d netId=%u",
+          static_cast<int>(sourceSlot), static_cast<int>(destSlot), sourceNetId);
   return true;
+}
+
+bool sendSwapRequest(void *player, int sourceSlot, int offhandSlot) {
+  (void)offhandSlot;
+  if (!player || sourceSlot < 0) return false;
+  void *inventory = playerInventory(player);
+  void *source = itemAt(inventory, sourceSlot);
+  void *offhand = const_cast<void *>(offhandItem(player));
+  if (!source || !offhand) return false;
+  uint8_t container = 0;
+  uint8_t requestSlot = 0;
+  inventoryRequestSlot(sourceSlot, container, requestSlot);
+  return sendSwapRequestSlots(player, container, requestSlot, source,
+                              kContainerOffhand, kOffhandRequestSlot, offhand);
+}
+
+bool sendRestoreRequest(void *player, int originalSlot, int offhandSlot) {
+  (void)offhandSlot;
+  if (!player || originalSlot < 0) return false;
+  void *inventory = playerInventory(player);
+  void *offhand = const_cast<void *>(offhandItem(player));
+  void *destination = itemAt(inventory, originalSlot);
+  if (!offhand) return false;
+  uint8_t container = 0;
+  uint8_t requestSlot = 0;
+  inventoryRequestSlot(originalSlot, container, requestSlot);
+  return sendSwapRequestSlots(player, kContainerOffhand, kOffhandRequestSlot,
+                              offhand, container, requestSlot, destination);
 }
 
 bool rawSwapStacks(void *a, void *b) {
@@ -556,7 +587,7 @@ void InventorySwap::update() {
       setError(-2);
       return;
     }
-    sendSwapRequest(player, empty, offhandSlotIndex(player));
+    sendRestoreRequest(player, empty, offhandSlotIndex(player));
     if (!rawSwapStacks(const_cast<void *>(hand), target)) {
       setError(-2);
       return;
@@ -575,7 +606,7 @@ void InventorySwap::update() {
     return;
   }
   const bool serverSynced =
-      sendSwapRequest(player, original, offhandSlotIndex(player));
+      sendRestoreRequest(player, original, offhandSlotIndex(player));
   if (!rawSwapStacks(const_cast<void *>(hand), returnedItem)) {
     setError(-2);
     return;
