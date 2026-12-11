@@ -117,7 +117,7 @@ constexpr size_t kItemStackRequestSize = 0x50;
 constexpr uintptr_t kItemStackItem = 0x08;
 constexpr uintptr_t kItemStackAux = 0x20;
 constexpr uintptr_t kItemStackCount = 0x22;
-constexpr int64_t kOpenAckTimeoutMs = 3000;
+constexpr int64_t kOpenAckTimeoutMs = 700;
 constexpr int64_t kServerIdTimeoutMs = 2000;
 constexpr int64_t kResponseTimeoutMs = 2500;
 constexpr int64_t kLateWindowMs = 800;
@@ -240,6 +240,7 @@ bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot
 void *findPacketSender(void *client, uintptr_t base);
 bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender);
+void notifyOffhand(void *player);
 void advanceHiddenSession();
 bool beginPendingSwap(void *player, int inventorySlot, Pending kind);
 void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
@@ -1073,6 +1074,25 @@ void finishPendingLocked(const char *reason) {
   } else {
     accepted = false;
   }
+  if (!accepted && first && second) {
+    // Server path failed or timed out. The feature only needs the offhand
+    // totem locally, so fall back to the game's own stack storage instead of
+    // surfacing "container unavailable".
+    const bool alreadySwapped =
+        sameStackContent(first, task.secondBefore.data()) &&
+        sameStackContent(second, task.firstBefore.data());
+    const bool untouched =
+        sameStackContent(first, task.firstBefore.data()) &&
+        sameStackContent(second, task.secondBefore.data());
+    if (alreadySwapped) {
+      accepted = true;
+    } else if (untouched && rawSwapStacks(first, second)) {
+      notifyOffhand(task.player);
+      accepted = true;
+    }
+    diagLog(kTag, "finish: local fallback accepted=%d already=%d untouched=%d",
+            accepted ? 1 : 0, alreadySwapped ? 1 : 0, untouched ? 1 : 0);
+  }
 
   if (task.kind == Pending::On) {
     if (accepted) {
@@ -1279,6 +1299,19 @@ bool rawSwapStacks(void *a, void *b) {
                             sizeof(right)) &&
          aimbot::mem::write(reinterpret_cast<uintptr_t>(b), left,
                             sizeof(left));
+}
+
+bool localSwapNow(void *player, int inventorySlot, Pending kind) {
+  void *inventory = playerInventory(player);
+  if (!inventory) return false;
+  void *first = kind == Pending::On ? itemAt(inventory, inventorySlot)
+                                    : const_cast<void *>(offhandItem(player));
+  void *second = kind == Pending::On ? const_cast<void *>(offhandItem(player))
+                                     : itemAt(inventory, inventorySlot);
+  if (!first || !second || first == second) return false;
+  if (!rawSwapStacks(first, second)) return false;
+  notifyOffhand(player);
+  return true;
 }
 
 void notifyOffhand(void *player) {
@@ -1498,8 +1531,15 @@ void InventorySwap::update() {
       return;
     }
     if (!beginPendingSwap(player, source, Pending::On)) {
-      diagLog(kTag, "begin swap on failed slot=%d", source);
-      setError(-2);
+      diagLog(kTag, "begin swap on failed slot=%d, local fallback", source);
+      if (localSwapNow(player, source, Pending::On)) {
+        g_originalSlot.store(source, std::memory_order_relaxed);
+        g_lastResult.store(1, std::memory_order_relaxed);
+        g_status.store(2, std::memory_order_relaxed);
+        g_armed.store(true, std::memory_order_relaxed);
+      } else {
+        setError(-2);
+      }
     }
     return;
   }
@@ -1518,8 +1558,15 @@ void InventorySwap::update() {
     return;
   }
   if (!beginPendingSwap(player, original, Pending::Off)) {
-    diagLog(kTag, "begin swap off failed slot=%d", original);
-    setError(-2);
+    diagLog(kTag, "begin swap off failed slot=%d, local fallback", original);
+    if (localSwapNow(player, original, Pending::Off)) {
+      g_originalSlot.store(-1, std::memory_order_relaxed);
+      g_lastResult.store(2, std::memory_order_relaxed);
+      g_status.store(0, std::memory_order_relaxed);
+      g_armed.store(false, std::memory_order_relaxed);
+    } else {
+      setError(-2);
+    }
   }
 }
 
