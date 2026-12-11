@@ -164,6 +164,8 @@ struct InventorySession {
   bool open = false;
   bool acknowledged = false;
   bool closeAckPending = false;
+  uint8_t openContainer = 0;
+  bool hasOpenContainer = false;
   int64_t touched = 0;
   int64_t lateUntil = 0;
 };
@@ -246,7 +248,7 @@ bool serverStackId(const void *stack, int32_t &id);
 bool hasServerStack(const void *stack);
 int stackCount(const void *stack);
 bool openHiddenInventory(void *player, uintptr_t base, void *sender);
-bool closeHiddenInventory(uintptr_t base, void *sender);
+bool closeHiddenInventory(uintptr_t base, void *sender, uint8_t container);
 void notifyOffhand(void *player);
 void advanceHiddenSession();
 bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending kind);
@@ -608,13 +610,13 @@ bool openHiddenInventory(void *player, uintptr_t base, void *sender) {
   return sent;
 }
 
-bool closeHiddenInventory(uintptr_t base, void *sender) {
+bool closeHiddenInventory(uintptr_t base, void *sender, uint8_t container) {
   if (!base || !sender) return false;
   void *packet = createRawPacket(base, kContainerCloseCtor,
                                  kContainerCloseSize);
   if (!packet) return false;
   auto *bytes = static_cast<uint8_t *>(packet);
-  bytes[0x2c] = 0;    // container id: inventory
+  bytes[0x2c] = container; // container id assigned by the server open
   bytes[0x2d] = 0xff; // container type / server-initiated sentinel
   bytes[0x2e] = 0;
   const bool sent = sendToServer(sender, packet);
@@ -769,7 +771,7 @@ void releaseSessionLocked() {
     const int64_t now = nowMs();
     g_closeReplies.push_back(now + kCloseReplyWindowMs);
     while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
-    closeHiddenInventory(base, sender);
+    closeHiddenInventory(base, sender, g_session.openContainer);
   } else {
     g_session = InventorySession{};
   }
@@ -808,9 +810,15 @@ bool suppressIncomingOpen(void *packet) {
   // Sourceblix checks container==0 && type==0xff. Some servers reply with
   // another type for the player inventory window, so a container-0 open
   // while we own the hidden session is still our ack.
+  const bool awaitingAck =
+      owned && (g_session.open && !g_session.acknowledged ||
+                g_session.closeAckPending);
   const bool hiddenInventory =
-      (container == 0 && type == 0xff) || (owned && container == 0);
+      (container == 0 && type == 0xff) || (owned && container == 0) ||
+      awaitingAck;
   if (hiddenInventory && owned) {
+    g_session.openContainer = container;
+    g_session.hasOpenContainer = true;
     if (g_session.open) {
       g_session.acknowledged = true;
       g_session.touched = now;
@@ -844,7 +852,9 @@ bool suppressIncomingClose(void *packet) {
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x2c, container);
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x2e, serverInitiated);
   const int64_t now = nowMs();
-  if (container == 0 && serverInitiated == 0 &&
+  const uint8_t wantContainer =
+      g_session.hasOpenContainer ? g_session.openContainer : 0;
+  if (container == wantContainer && serverInitiated == 0 &&
       consumeCloseReply(now, serverInitiated != 0)) {
     diagLog(kTag, "private close reply swallowed");
     return true;
@@ -857,7 +867,7 @@ bool suppressIncomingClose(void *packet) {
             static_cast<unsigned>(serverInitiated), owned ? 1 : 0,
             g_pending.active ? 1 : 0);
   }
-  if (container != 0 || !owned) return false;
+  if (container != wantContainer || !owned) return false;
   g_session.open = false;
   g_session.acknowledged = false;
   g_session.lateUntil = now + kLateWindowMs;
@@ -1181,7 +1191,7 @@ void advanceHiddenSession() {
     if (g_session.sender && g_session.base) {
       g_closeReplies.push_back(now + kCloseReplyWindowMs);
       while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
-      closeHiddenInventory(g_session.base, g_session.sender);
+      closeHiddenInventory(g_session.base, g_session.sender, g_session.openContainer);
     }
   }
   if (!g_pending.active) {
