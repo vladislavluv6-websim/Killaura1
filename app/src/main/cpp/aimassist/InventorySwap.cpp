@@ -173,6 +173,7 @@ struct RetiredRequest {
 };
 
 thread_local bool g_ownPacket = false;
+std::atomic<uintptr_t> g_lastSender{0};
 std::recursive_mutex g_mutex;
 PendingSwap g_pending;
 InventorySession g_session;
@@ -185,6 +186,7 @@ bool g_hooksReady = false;
 using PacketHandleFn = void (*)(void *, void *, void *, void **);
 using GetPacketIdFn = int (*)(void *);
 using LoopbackSendFn = void (*)(void *, void *);
+using LoopbackSendToFn = void (*)(void *, void *, uint8_t, void *);
 PacketHandleFn g_openHandlerOriginal = nullptr;
 PacketHandleFn g_closeHandlerOriginal = nullptr;
 PacketHandleFn g_responseHandlerOriginal = nullptr;
@@ -457,8 +459,15 @@ bool objectHasVtable(uintptr_t object, uintptr_t expectedVtable) {
 }
 
 void *findPacketSender(void *client, uintptr_t base) {
-  if (!client || !base) return nullptr;
+  if (!base) return nullptr;
   const uintptr_t expected = base + kLoopbackPacketSenderVtable;
+  const uintptr_t cached = g_lastSender.load(std::memory_order_acquire);
+  if (objectHasVtable(cached, expected)) {
+    diagLog(kTag, "packet sender from cached traffic = %p",
+            reinterpret_cast<void *>(cached));
+    return reinterpret_cast<void *>(cached);
+  }
+  if (!client) return nullptr;
   const uintptr_t root = reinterpret_cast<uintptr_t>(client);
 
   // ClientInstance::mPacketSender was +0x1D0 on the Windows build. Keep the
@@ -1126,29 +1135,31 @@ void advanceHiddenSession() {
     task.response = 255;
   }
   if (!task.submitted && task.response < 0) {
+    if (!task.openAcknowledged && now - task.started < kOpenAckTimeoutMs) {
+      return;
+    }
     if (!task.openAcknowledged) {
-      if (now - task.started < kOpenAckTimeoutMs) return;
-      diagLog(kTag, "open ack timeout");
+      // Some servers never mirror the inventory ContainerOpen. The request is
+      // valid on its own, so try it once instead of failing the whole feature.
+      diagLog(kTag, "open ack timeout, submitting without ack");
+    }
+    void *first = task.kind == Pending::On
+                      ? itemAt(task.inventory, task.sourceSlot)
+                      : const_cast<void *>(offhandItem(task.player));
+    void *second = task.kind == Pending::On
+                       ? const_cast<void *>(offhandItem(task.player))
+                       : itemAt(task.inventory, task.sourceSlot);
+    if (!first || !second ||
+        !sameStackContent(first, task.firstBefore.data()) ||
+        !sameStackContent(second, task.secondBefore.data())) {
       task.response = 255;
     } else {
-      void *first = task.kind == Pending::On
-                        ? itemAt(task.inventory, task.sourceSlot)
-                        : const_cast<void *>(offhandItem(task.player));
-      void *second = task.kind == Pending::On
-                         ? const_cast<void *>(offhandItem(task.player))
-                         : itemAt(task.inventory, task.sourceSlot);
-      if (!first || !second ||
-          !sameStackContent(first, task.firstBefore.data()) ||
-          !sameStackContent(second, task.secondBefore.data())) {
+      int32_t id = 0;
+      if (!serverStackId(first, id) || !serverStackId(second, id)) {
+        if (now - task.started < kServerIdTimeoutMs) return;
         task.response = 255;
-      } else {
-        int32_t id = 0;
-        if (!serverStackId(first, id) || !serverStackId(second, id)) {
-          if (now - task.started < kServerIdTimeoutMs) return;
-          task.response = 255;
-        } else if (!submitPendingRequestLocked()) {
-          task.response = 255;
-        }
+      } else if (!submitPendingRequestLocked()) {
+        task.response = 255;
       }
     }
     if (task.response < 0) return;
@@ -1360,13 +1371,21 @@ void noteNativeOutgoing(void *packet) {
 }
 
 extern "C" void inventorySendDetour(void *self, void *packet) {
+  if (self) g_lastSender.store(reinterpret_cast<uintptr_t>(self),
+                               std::memory_order_release);
   if (!g_ownPacket) noteNativeOutgoing(packet);
   if (g_sendOriginal) g_sendOriginal(self, packet);
 }
 
-extern "C" void inventorySendToDetour(void *self, void *packet) {
+extern "C" void inventorySendToDetour(void *self, void *networkIdentifier,
+                                      uint8_t broadcast, void *packet) {
+  if (self) g_lastSender.store(reinterpret_cast<uintptr_t>(self),
+                               std::memory_order_release);
   if (!g_ownPacket) noteNativeOutgoing(packet);
-  if (g_sendToOriginal) g_sendToOriginal(self, packet);
+  if (g_sendToOriginal) {
+    reinterpret_cast<LoopbackSendToFn>(g_sendToOriginal)(
+        self, networkIdentifier, broadcast, packet);
+  }
 }
 
 void InventorySwap::installPacketHooks(uintptr_t libStart) {
