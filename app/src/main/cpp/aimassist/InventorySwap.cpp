@@ -1004,8 +1004,6 @@ bool submitPendingRequestLocked() {
     }
   }
   std::free(packet);
-  std::free(data);
-  std::free(action);
   if (!sent) {
     diagLog(kTag, "submit: send failed req=%d", task.request);
     return false;
@@ -1207,15 +1205,20 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
   task.request = g_nextRequest;
   g_nextRequest -= 2;
   if (g_nextRequest < -1000000000) g_nextRequest = -1000001;
+  // ItemStackRequest wire enum: the builder maps the combined player
+  // inventory to Hotbar (28) / Inventory (29); sending the legacy combine
+  // value 12 directly is rejected by the 1.26.60 server.
+  const uint8_t inventoryContainer =
+      inventorySlot < 9 ? kContainerHotbar : kContainerInventory;
   if (kind == Pending::On) {
-    task.firstContainer = 12;
+    task.firstContainer = inventoryContainer;
     task.firstRequestSlot = static_cast<uint8_t>(inventorySlot);
     task.secondContainer = kContainerOffhand;
     task.secondRequestSlot = kOffhandRequestSlot;
   } else {
     task.firstContainer = kContainerOffhand;
     task.firstRequestSlot = kOffhandRequestSlot;
-    task.secondContainer = 12;
+    task.secondContainer = inventoryContainer;
     task.secondRequestSlot = static_cast<uint8_t>(inventorySlot);
   }
   if (!snapshotStack(first, task.firstBefore) ||
