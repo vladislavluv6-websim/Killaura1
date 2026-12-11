@@ -1572,17 +1572,24 @@ void InventorySwap::update() {
     int source = -1;
     for (int slot = 0; slot < static_cast<int>(kMaxSlots); ++slot) {
       void *candidate = itemAt(inventory, slot);
-      if (candidate && isTotem(candidate) &&
-          (stackCount(candidate) > 0 || hasServerStack(candidate))) {
+      if (!candidate) continue;
+      const std::string scanName = itemIdentifier(candidate);
+      if (scanName.empty()) continue;
+      diagLog(kTag, "scan slot=%d name=%s count=%d srv=%d", slot,
+              scanName.c_str(), stackCount(candidate),
+              hasServerStack(candidate) ? 1 : 0);
+      if (scanName.find("totem") != std::string::npos) {
         source = slot;
         break;
       }
     }
     if (source < 0) {
+      diagLog(kTag, "scan: no totem by name in inventory");
       dumpInventory(player, inventory);
       setError(-1);
       return;
     }
+    diagLog(kTag, "scan: selected totem slot=%d", source);
     if (!beginPendingSwap(player, source, Pending::On)) {
       diagLog(kTag, "begin swap on failed slot=%d", source);
       setError(-2);
