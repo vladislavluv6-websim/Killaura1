@@ -387,6 +387,9 @@ bool isTotemName(std::string identifier) {
 }
 
 bool isTotem(void *stack) {
+  // Пустой слот может сохранять указатель на старый предмет: без проверки
+  // count такой слот принимался за тотем, и AutoSwap выбирал пустую клетку.
+  if (!stack || isEmptyStack(stack)) return false;
   // Оба способа проверяются всегда: getDescriptionId может вернуть непустой,
   // но не тот identifier (descriptor/локализованное имя).
   if (isTotemName(itemIdentifier(stack))) return true;
@@ -1522,7 +1525,8 @@ void InventorySwap::update() {
     }
     int source = -1;
     for (int slot = 0; slot < static_cast<int>(kMaxSlots); ++slot) {
-      if (isTotem(itemAt(inventory, slot))) {
+      void *candidate = itemAt(inventory, slot);
+      if (candidate && stackCount(candidate) > 0 && isTotem(candidate)) {
         source = slot;
         break;
       }
