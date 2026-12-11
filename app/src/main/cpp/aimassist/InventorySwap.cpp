@@ -719,9 +719,14 @@ bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot
   // Сервер может скрывать count, но network id остаётся настоящим. Поэтому
   // копируем id даже для локально пустого стака, как это делает copyNetId.
   if (tag == 0) {
-    return aimbot::mem::read(
-        reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
-        out.netId.bytes, sizeof(out.netId.bytes));
+    int32_t value = 0;
+    if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
+                           value)) {
+      return false;
+    }
+    std::memset(out.netId.bytes, 0, sizeof(out.netId.bytes));
+    std::memcpy(out.netId.bytes, &value, sizeof(value));
+    return true;
   }
   if (stackCount(stack) != 0) {
     diagLog(kTag, "fillSlotInfo: predicted network id tag=%u",
@@ -793,9 +798,18 @@ bool suppressIncomingOpen(void *packet) {
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x30, container);
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x31, type);
   const int64_t now = nowMs();
-  const bool hiddenInventory = container == 0 && type == 0xff;
   const bool owned =
       g_session.open || g_session.closeAckPending || now < g_session.lateUntil;
+  if (owned || g_pending.active) {
+    diagLog(kTag, "incoming open container=%u type=%u owned=%d pending=%d",
+            static_cast<unsigned>(container), static_cast<unsigned>(type),
+            owned ? 1 : 0, g_pending.active ? 1 : 0);
+  }
+  // Sourceblix checks container==0 && type==0xff. Some servers reply with
+  // another type for the player inventory window, so a container-0 open
+  // while we own the hidden session is still our ack.
+  const bool hiddenInventory =
+      (container == 0 && type == 0xff) || (owned && container == 0);
   if (hiddenInventory && owned) {
     if (g_session.open) {
       g_session.acknowledged = true;
@@ -837,6 +851,12 @@ bool suppressIncomingClose(void *packet) {
   }
   const bool owned =
       g_session.open || g_session.closeAckPending || now < g_session.lateUntil;
+  if (owned || g_pending.active) {
+    diagLog(kTag, "incoming close container=%u server=%u owned=%d pending=%d",
+            static_cast<unsigned>(container),
+            static_cast<unsigned>(serverInitiated), owned ? 1 : 0,
+            g_pending.active ? 1 : 0);
+  }
   if (container != 0 || !owned) return false;
   g_session.open = false;
   g_session.acknowledged = false;
