@@ -117,7 +117,7 @@ constexpr size_t kItemStackRequestSize = 0x50;
 constexpr uintptr_t kItemStackItem = 0x08;
 constexpr uintptr_t kItemStackAux = 0x20;
 constexpr uintptr_t kItemStackCount = 0x22;
-constexpr int64_t kOpenAckTimeoutMs = 700;
+constexpr int64_t kOpenAckTimeoutMs = 3000;
 constexpr int64_t kServerIdTimeoutMs = 2000;
 constexpr int64_t kResponseTimeoutMs = 2500;
 constexpr int64_t kLateWindowMs = 800;
@@ -663,11 +663,8 @@ bool serverStackId(const void *stack, int32_t &id) {
                          value)) {
     return false;
   }
-  if (count == 0) {
-    id = 0;
-    return true;
-  }
-  if (tag != 0 || value <= 0) return false;
+  if (tag != 0) return false;
+  if (count != 0 && value <= 0) return false;
   id = value;
   return true;
 }
@@ -963,21 +960,8 @@ bool submitPendingRequestLocked() {
     diagLog(kTag, "submit: stacks are not server-authoritative");
     return false;
   }
-  // Use the game's own request builder: it normalizes the combined player
-  // inventory (12) into the wire Hotbar/Inventory containers and allocates a
-  // correctly tagged Swap variant. Hand-built packets bypassed that
-  // normalization and were rejected by the server.
-  void *client = ClientBridge::instance().getClientInstance();
-  const uintptr_t builderVtable = g_session.base + kRequestBuilderVtable;
-  void *builder = findRequestBuilder(task.player, builderVtable);
-  if (!builder) builder = findRequestBuilder(client, builderVtable);
-  if (!builder) {
-    diagLog(kTag, "submit: request builder not found player=%p client=%p",
-            task.player, client);
-    return false;
-  }
-  const uint8_t firstContainer = task.kind == Pending::On ? 12 : kContainerOffhand;
-  const uint8_t secondContainer = task.kind == Pending::On ? kContainerOffhand : 12;
+  const uint8_t firstContainer = task.firstContainer;
+  const uint8_t secondContainer = task.secondContainer;
   ItemStackRequestSlotInfo src{};
   ItemStackRequestSlotInfo dst{};
   if (!fillSlotInfo(src, firstContainer, task.firstRequestSlot, first) ||
@@ -985,50 +969,60 @@ bool submitPendingRequestLocked() {
     diagLog(kTag, "submit: slot info read failed");
     return false;
   }
-  void *action = nullptr;
-  reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
-      &action, &src, &dst);
-  if (!action) {
-    diagLog(kTag, "submit: action allocation failed");
-    return false;
-  }
-  auto *actionBytes = static_cast<unsigned char *>(action);
-  actionBytes[0x58] = 2;
 
-  auto *initRequest = reinterpret_cast<InitRequestFn>(g_session.base + kInitRequest);
-  initRequest(builder, 1);
-  uintptr_t data = 0;
-  int32_t requestId = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, data) ||
-      !aimbot::mem::isPlausiblePointer(data) ||
-      !aimbot::mem::read(data + 0x08, requestId) || requestId == 0) {
-    diagLog(kTag, "submit: init failed builder=%p data=%p", builder,
-            reinterpret_cast<void *>(data));
+  // sourceblix constructs the ItemStackRequest by hand: 0x48-byte request
+  // data with the AddItemStackRequestData vtable, a separate 0x60-byte Swap
+  // action and two 0x28-byte slot infos. The request action id lives at
+  // action+0x58 and the data vector spans data+0x10..data+0x20. The game does
+  // not own these buffers, so they are intentionally leaked after send.
+  auto *data = static_cast<unsigned char *>(std::malloc(0x48));
+  auto *action = static_cast<unsigned char *>(std::malloc(0x60));
+  if (!data || !action) {
+    std::free(data);
+    std::free(action);
+    diagLog(kTag, "submit: request allocation failed");
     return false;
   }
-  task.request = requestId;
-  reinterpret_cast<AddRequestActionFn>(g_session.base + kAddRequestAction)(
-      builder, &action);
-  if (action) {
-    diagLog(kTag, "submit: action rejected type=%u",
-            static_cast<unsigned>(static_cast<unsigned char *>(action)[0x58]));
+  std::memset(data, 0, 0x48);
+  std::memset(action, 0, 0x60);
+  const uintptr_t dataVtable = g_session.base + kRequestDataVtable;
+  std::memcpy(data, &dataVtable, sizeof(dataVtable));
+  *reinterpret_cast<int32_t *>(data + 0x08) = task.request;
+  *reinterpret_cast<int32_t *>(data + 0x40) = -1;
+  auto *actionsBegin = action;
+  auto *actionsEnd = action + 0x60;
+  std::memcpy(data + 0x10, &actionsBegin, sizeof(actionsBegin));
+  std::memcpy(data + 0x18, &actionsEnd, sizeof(actionsEnd));
+  std::memcpy(data + 0x20, &actionsEnd, sizeof(actionsEnd));
+  action[0x58] = 2; // ItemStackRequestActionType::Swap
+  std::memcpy(action, &src, sizeof(src));
+  std::memcpy(action + 0x28, &dst, sizeof(dst));
+
+  void *packet = createRawPacket(g_session.base, kItemStackRequestCtor,
+                                 kItemStackRequestSize);
+  if (!packet) {
+    diagLog(kTag, "submit: request packet allocation failed");
     return false;
   }
-  uint8_t gate = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
-  if (gate == 0) {
-    aimbot::mem::write(reinterpret_cast<uintptr_t>(builder) + 0x08,
-                       static_cast<uint8_t>(1));
+  auto *packetBytes = static_cast<unsigned char *>(packet);
+  std::memcpy(packetBytes + 0x30, &data, sizeof(data));
+  auto *payloadEnd = data + 0x48;
+  std::memcpy(packetBytes + 0x38, &payloadEnd, sizeof(payloadEnd));
+  std::memcpy(packetBytes + 0x40, &payloadEnd, sizeof(payloadEnd));
+  *reinterpret_cast<int32_t *>(packetBytes + 0x48) = 5;
+  const bool sent = sendToServer(g_session.sender, packet);
+  std::free(packet);
+  if (!sent) {
+    diagLog(kTag, "submit: send failed");
+    return false;
   }
-  reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
-  reinterpret_cast<RequestLifecycleFn>(g_session.base + kFlushRequests)(builder);
   task.submitted = true;
   task.submittedAt = nowMs();
   diagLog(kTag,
-          "submit: req=%d builder=%p data=%p first=%u/%u id=%d second=%u/%u id=%d",
-          task.request, builder, reinterpret_cast<void *>(data), firstContainer,
-          task.firstRequestSlot, firstId, secondContainer, task.secondRequestSlot,
-          secondId);
+          "submit: req=%d data=%p action=%p first=%u/%u id=%d second=%u/%u id=%d",
+          task.request, static_cast<void *>(data),
+          static_cast<void *>(action), firstContainer, task.firstRequestSlot,
+          firstId, secondContainer, task.secondRequestSlot, secondId);
   return true;
 }
 
@@ -1071,28 +1065,8 @@ void finishPendingLocked(const char *reason) {
     } else {
       accepted = false;
     }
-  } else {
-    accepted = false;
   }
-  if (!accepted && first && second) {
-    // Server path failed or timed out. The feature only needs the offhand
-    // totem locally, so fall back to the game's own stack storage instead of
-    // surfacing "container unavailable".
-    const bool alreadySwapped =
-        sameStackContent(first, task.secondBefore.data()) &&
-        sameStackContent(second, task.firstBefore.data());
-    const bool untouched =
-        sameStackContent(first, task.firstBefore.data()) &&
-        sameStackContent(second, task.secondBefore.data());
-    if (alreadySwapped) {
-      accepted = true;
-    } else if (untouched && rawSwapStacks(first, second)) {
-      notifyOffhand(task.player);
-      accepted = true;
-    }
-    diagLog(kTag, "finish: local fallback accepted=%d already=%d untouched=%d",
-            accepted ? 1 : 0, alreadySwapped ? 1 : 0, untouched ? 1 : 0);
-  }
+  if (accepted && (!first || !second)) accepted = false;
 
   if (task.kind == Pending::On) {
     if (accepted) {
@@ -1299,19 +1273,6 @@ bool rawSwapStacks(void *a, void *b) {
                             sizeof(right)) &&
          aimbot::mem::write(reinterpret_cast<uintptr_t>(b), left,
                             sizeof(left));
-}
-
-bool localSwapNow(void *player, int inventorySlot, Pending kind) {
-  void *inventory = playerInventory(player);
-  if (!inventory) return false;
-  void *first = kind == Pending::On ? itemAt(inventory, inventorySlot)
-                                    : const_cast<void *>(offhandItem(player));
-  void *second = kind == Pending::On ? const_cast<void *>(offhandItem(player))
-                                     : itemAt(inventory, inventorySlot);
-  if (!first || !second || first == second) return false;
-  if (!rawSwapStacks(first, second)) return false;
-  notifyOffhand(player);
-  return true;
 }
 
 void notifyOffhand(void *player) {
@@ -1531,15 +1492,8 @@ void InventorySwap::update() {
       return;
     }
     if (!beginPendingSwap(player, source, Pending::On)) {
-      diagLog(kTag, "begin swap on failed slot=%d, local fallback", source);
-      if (localSwapNow(player, source, Pending::On)) {
-        g_originalSlot.store(source, std::memory_order_relaxed);
-        g_lastResult.store(1, std::memory_order_relaxed);
-        g_status.store(2, std::memory_order_relaxed);
-        g_armed.store(true, std::memory_order_relaxed);
-      } else {
-        setError(-2);
-      }
+      diagLog(kTag, "begin swap on failed slot=%d", source);
+      setError(-2);
     }
     return;
   }
@@ -1558,15 +1512,8 @@ void InventorySwap::update() {
     return;
   }
   if (!beginPendingSwap(player, original, Pending::Off)) {
-    diagLog(kTag, "begin swap off failed slot=%d, local fallback", original);
-    if (localSwapNow(player, original, Pending::Off)) {
-      g_originalSlot.store(-1, std::memory_order_relaxed);
-      g_lastResult.store(2, std::memory_order_relaxed);
-      g_status.store(0, std::memory_order_relaxed);
-      g_armed.store(false, std::memory_order_relaxed);
-    } else {
-      setError(-2);
-    }
+    diagLog(kTag, "begin swap off failed slot=%d", original);
+    setError(-2);
   }
 }
 
