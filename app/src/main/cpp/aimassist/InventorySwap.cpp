@@ -259,10 +259,21 @@ void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
   requestSlot = static_cast<uint8_t>(slot);
 }
 
+// mem::read rejects addresses that are not 4-byte aligned, but the
+// ItemStack count byte lives at +0x22. Read an aligned window instead.
+bool readStackByte(const void *stack, uintptr_t offset, uint8_t &out) {
+  const uintptr_t address = reinterpret_cast<uintptr_t>(stack) + offset;
+  const uintptr_t base = address & ~uintptr_t{3};
+  uint32_t window = 0;
+  if (!aimbot::mem::read(base, window)) return false;
+  out = static_cast<uint8_t>((window >> ((address - base) * 8)) & 0xff);
+  return true;
+}
+
 bool isEmptyStack(const void *stack) {
   if (!stack) return true;
   uint8_t count = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + 0x22, count)) {
+  if (!readStackByte(stack, 0x22, count)) {
     return true;
   }
   return count == 0;
@@ -659,9 +670,7 @@ bool snapshotStack(const void *stack,
 
 int stackCount(const void *stack) {
   uint8_t count = 0;
-  if (!stack ||
-      !aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackCount,
-                         count)) {
+  if (!stack || !readStackByte(stack, kItemStackCount, count)) {
     return 0;
   }
   return count;
@@ -688,8 +697,7 @@ bool serverStackId(const void *stack, int32_t &id) {
   uint8_t count = 0;
   uint8_t tag = 1;
   int32_t value = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackCount,
-                         count) ||
+  if (!readStackByte(stack, kItemStackCount, count) ||
       !aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetIdTag,
                          tag) ||
       !aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
@@ -757,8 +765,18 @@ void setServerStack(void *stack, const SlotResult &result) {
   if (!stack) return;
   const uint8_t count =
       static_cast<uint8_t>(std::clamp(result.count, 0, 255));
-  aimbot::mem::write(reinterpret_cast<uintptr_t>(stack) + kItemStackCount,
-                     count);
+  {
+    const uintptr_t address =
+        reinterpret_cast<uintptr_t>(stack) + kItemStackCount;
+    const uintptr_t base = address & ~uintptr_t{3};
+    uint32_t window = 0;
+    if (aimbot::mem::read(base, window)) {
+      const unsigned shift = static_cast<unsigned>(address - base) * 8;
+      window = (window & ~(0xffu << shift)) |
+               (static_cast<uint32_t>(count) << shift);
+      aimbot::mem::write(base, window);
+    }
+  }
   std::array<unsigned char, 0x18> netId{};
   const int32_t value = result.count > 0 ? result.netId : 0;
   std::memcpy(netId.data(), &value, sizeof(value));
@@ -850,6 +868,7 @@ bool suppressIncomingOpen(void *packet) {
     return true;
   }
   if (!hiddenInventory) {
+    if (!owned && !g_pending.active) return false;
     // A real UI window belongs to the user. Relinquish the private holder and
     // never let a pending unsent swap fight the user's screen.
     cancelPendingLocked();
