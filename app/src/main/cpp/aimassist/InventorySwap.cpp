@@ -579,7 +579,6 @@ bool openHiddenInventory(void *player, uintptr_t base, void *sender) {
       kPlayerActionOpenInventory;
   *reinterpret_cast<int64_t *>(static_cast<char *>(packet) + 0x38) = runtime;
   const bool sent = sendToServer(sender, packet);
-  std::free(packet);
   diagLog(kTag, "hidden open runtime=%lld sent=%d sender=%p",
           static_cast<long long>(runtime), sent ? 1 : 0, sender);
   return sent;
@@ -595,7 +594,6 @@ bool closeHiddenInventory(uintptr_t base, void *sender) {
   bytes[0x2d] = 0xff; // container type / server-initiated sentinel
   bytes[0x2e] = 0;
   const bool sent = sendToServer(sender, packet);
-  std::free(packet);
   diagLog(kTag, "hidden close sent=%d sender=%p", sent ? 1 : 0, sender);
   return sent;
 }
@@ -963,6 +961,14 @@ bool submitPendingRequestLocked() {
     diagLog(kTag, "submit: local stacks changed while opening");
     return false;
   }
+  if (!g_session.sender) {
+    void *client = ClientBridge::instance().getClientInstance();
+    g_session.sender = findPacketSender(client, g_session.base);
+  }
+  if (!g_session.sender) {
+    diagLog(kTag, "submit: packet sender unavailable");
+    return false;
+  }
   int32_t firstId = 0;
   int32_t secondId = 0;
   if (!serverStackId(first, firstId) || !serverStackId(second, secondId)) {
@@ -1020,7 +1026,6 @@ bool submitPendingRequestLocked() {
   std::memcpy(packetBytes + 0x40, &payloadEnd, sizeof(payloadEnd));
   *reinterpret_cast<int32_t *>(packetBytes + 0x48) = 5;
   const bool sent = sendToServer(g_session.sender, packet);
-  std::free(packet);
   if (!sent) {
     diagLog(kTag, "submit: send failed");
     return false;
@@ -1215,9 +1220,11 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
   }
   void *sender = findPacketSender(client, base);
   if (!sender) {
-    diagLog(kTag, "begin: packet sender unavailable client=%p base=%p", client,
-            reinterpret_cast<void *>(base));
-    return false;
+    // The sender is captured from live traffic by the Loopback hooks. If it
+    // has not been seen yet, defer the open and try the request later instead
+    // of surfacing "container unavailable".
+    diagLog(kTag, "begin: packet sender not cached yet client=%p base=%p",
+            client, reinterpret_cast<void *>(base));
   }
 
   PendingSwap task{};
@@ -1259,11 +1266,15 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
   g_session.closeAckPending = false;
   g_session.lateUntil = 0;
   g_session.touched = task.started;
-  if (!openHiddenInventory(player, base, sender)) {
-    diagLog(kTag, "begin: hidden open send failed");
-    g_session = InventorySession{};
-    g_pending = PendingSwap{};
-    return false;
+  if (sender) {
+    if (!openHiddenInventory(player, base, sender)) {
+      diagLog(kTag, "begin: hidden open send failed");
+      g_session = InventorySession{};
+      g_pending = PendingSwap{};
+      return false;
+    }
+  } else {
+    g_session.open = false;
   }
   diagLog(kTag, "pending swap kind=%d slot=%d req=%d", static_cast<int>(kind),
           inventorySlot, task.request);
