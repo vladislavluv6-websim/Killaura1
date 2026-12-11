@@ -111,6 +111,7 @@ constexpr uintptr_t kContainerCloseHandle = 0xcc523f8;
 constexpr uintptr_t kItemStackResponseHandle = 0xcc54efc;
 constexpr uintptr_t kLoopbackSend = 0xcc8934c;
 constexpr uintptr_t kLoopbackSendTo = 0xcc893d8;
+constexpr uintptr_t kLoopbackSendToServer = 0xcc89550;
 constexpr uintptr_t kRequestDataVtable = 0x13d21B78;
 constexpr uintptr_t kItemStackRequestCtor = 0xC644DF0;
 constexpr size_t kItemStackRequestSize = 0x50;
@@ -192,6 +193,7 @@ PacketHandleFn g_closeHandlerOriginal = nullptr;
 PacketHandleFn g_responseHandlerOriginal = nullptr;
 LoopbackSendFn g_sendOriginal = nullptr;
 LoopbackSendFn g_sendToOriginal = nullptr;
+LoopbackSendFn g_sendToServerOriginal = nullptr;
 
 int64_t nowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1399,6 +1401,13 @@ extern "C" void inventorySendToDetour(void *self, void *networkIdentifier,
   }
 }
 
+extern "C" void inventorySendToServerDetour(void *self, void *packet) {
+  if (self) g_lastSender.store(reinterpret_cast<uintptr_t>(self),
+                               std::memory_order_release);
+  if (!g_ownPacket) noteNativeOutgoing(packet);
+  if (g_sendToServerOriginal) g_sendToServerOriginal(self, packet);
+}
+
 void InventorySwap::installPacketHooks(uintptr_t libStart) {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   if (g_hooksInstalled) return;
@@ -1412,7 +1421,6 @@ void InventorySwap::installPacketHooks(uintptr_t libStart) {
   aimbot::mem::read(libStart + kContainerOpenHandle, prologue);
   if (prologue != 0xf9400048u) {
     diagLog(kTag, "packet hooks: open prologue mismatch 0x%08x", prologue);
-    return;
   }
   bool allOk = true;
   const auto install = [&](uintptr_t offset, void *detour, void **original,
@@ -1435,6 +1443,9 @@ void InventorySwap::installPacketHooks(uintptr_t libStart) {
           reinterpret_cast<void **>(&g_sendOriginal), "send");
   install(kLoopbackSendTo, reinterpret_cast<void *>(&inventorySendToDetour),
           reinterpret_cast<void **>(&g_sendToOriginal), "sendTo");
+  install(kLoopbackSendToServer,
+          reinterpret_cast<void *>(&inventorySendToServerDetour),
+          reinterpret_cast<void **>(&g_sendToServerOriginal), "sendToServer");
   g_hooksInstalled = allOk;
   g_hooksReady = allOk;
   diagLog(kTag, "packet hooks installed=%d", allOk ? 1 : 0);
