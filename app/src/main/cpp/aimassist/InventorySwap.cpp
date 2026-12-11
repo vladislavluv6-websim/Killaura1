@@ -707,6 +707,21 @@ bool hasServerStack(const void *stack) {
   return serverStackId(stack, id) && id > 0;
 }
 
+// A filled slot must carry a server network id. A genuinely empty slot
+// (no item pointer) is a valid destination even without one.
+bool requestStackReady(const void *stack) {
+  if (!stack) return false;
+  int32_t id = 0;
+  if (serverStackId(stack, id)) return true;
+  if (stackCount(stack) != 0) return false;
+  uintptr_t item = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackItem,
+                         item)) {
+    return false;
+  }
+  return item == 0;
+}
+
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack) {
   std::memset(&out, 0, sizeof(out));
@@ -1038,7 +1053,9 @@ bool submitPendingRequestLocked() {
   }
   int32_t firstId = 0;
   int32_t secondId = 0;
-  if (!serverStackId(first, firstId) || !serverStackId(second, secondId)) {
+  serverStackId(first, firstId);
+  serverStackId(second, secondId);
+  if (!requestStackReady(first) || !requestStackReady(second)) {
     diagLog(kTag, "submit: stacks are not server-authoritative");
     return false;
   }
@@ -1228,11 +1245,42 @@ void advanceHiddenSession() {
     if (!first || !second ||
         !sameStackContent(first, task.firstBefore.data()) ||
         !sameStackContent(second, task.secondBefore.data())) {
+      diagLog(kTag,
+              "advance: stacks changed first=%p c=%d same=%d second=%p c=%d "
+              "same=%d",
+              first, first ? stackCount(first) : -1,
+              first ? (sameStackContent(first, task.firstBefore.data()) ? 1 : 0)
+                    : 0,
+              second, second ? stackCount(second) : -1,
+              second ? (sameStackContent(second, task.secondBefore.data()) ? 1
+                                                                            : 0)
+                       : 0);
       task.response = 255;
     } else {
-      int32_t id = 0;
-      if (!serverStackId(first, id) || !serverStackId(second, id)) {
+      if (!requestStackReady(first) || !requestStackReady(second)) {
         if (now - task.started < kServerIdTimeoutMs) return;
+        uint8_t firstTag = 0xff;
+        uint8_t secondTag = 0xff;
+        int32_t firstNet = 0;
+        int32_t secondNet = 0;
+        aimbot::mem::read(reinterpret_cast<uintptr_t>(first) +
+                               kItemStackNetIdTag,
+                           firstTag);
+        aimbot::mem::read(reinterpret_cast<uintptr_t>(second) +
+                               kItemStackNetIdTag,
+                           secondTag);
+        aimbot::mem::read(reinterpret_cast<uintptr_t>(first) +
+                               kItemStackNetId,
+                           firstNet);
+        aimbot::mem::read(reinterpret_cast<uintptr_t>(second) +
+                               kItemStackNetId,
+                           secondNet);
+        diagLog(kTag,
+                "advance: server id missing first c=%d tag=%u net=%d second "
+                "c=%d tag=%u net=%d",
+                stackCount(first), static_cast<unsigned>(firstTag), firstNet,
+                stackCount(second), static_cast<unsigned>(secondTag),
+                secondNet);
         task.response = 255;
       } else if (!submitPendingRequestLocked()) {
         task.response = 255;
