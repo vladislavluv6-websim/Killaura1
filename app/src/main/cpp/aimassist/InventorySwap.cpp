@@ -1052,17 +1052,24 @@ void finishPendingLocked(const char *reason) {
   void *second = task.kind == Pending::On
                      ? const_cast<void *>(offhandItem(task.player))
                      : itemAt(task.inventory, task.sourceSlot);
-  if (accepted && first && second &&
-      !sameStackContent(first, task.firstBefore.data())) {
-    accepted = false;
-  }
-  if (accepted && first && second &&
-      !sameStackContent(second, task.secondBefore.data())) {
-    accepted = false;
-  }
-  if (accepted && first && second && rawSwapStacks(first, second)) {
-    setServerStack(first, task.firstResult);
-    setServerStack(second, task.secondResult);
+  if (accepted && first && second) {
+    // The native request builder may already have applied its local
+    // prediction, so accept both the untouched and the predicted layout.
+    const bool alreadySwapped =
+        sameStackContent(first, task.secondBefore.data()) &&
+        sameStackContent(second, task.firstBefore.data());
+    const bool untouched =
+        sameStackContent(first, task.firstBefore.data()) &&
+        sameStackContent(second, task.secondBefore.data());
+    if (alreadySwapped) {
+      setServerStack(first, task.firstResult);
+      setServerStack(second, task.secondResult);
+    } else if (untouched && rawSwapStacks(first, second)) {
+      setServerStack(first, task.firstResult);
+      setServerStack(second, task.secondResult);
+    } else {
+      accepted = false;
+    }
   } else {
     accepted = false;
   }
