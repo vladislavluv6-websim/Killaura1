@@ -242,6 +242,8 @@ bool inventoryItems(void *inventory, uintptr_t &begin, uintptr_t &end);
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack);
 void *findPacketSender(void *client, uintptr_t base);
+bool serverStackId(const void *stack, int32_t &id);
+bool hasServerStack(const void *stack);
 bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender);
 void notifyOffhand(void *player);
@@ -359,7 +361,10 @@ bool equipOffhand(void *player, const void *item) {
   // В survival Actor::setOffhandSlot иногда не обновляет hand-контейнер
   // до серверного подтверждения. Проверяем и при необходимости пишем
   // напрямую в offhand-слот контейнера (тот же ItemStack, без дубля).
-  if (isTotem(const_cast<void *>(offhandItem(player)))) return true;
+  void *equipped = const_cast<void *>(offhandItem(player));
+  if (isTotem(equipped) && (stackCount(equipped) > 0 || hasServerStack(equipped))) {
+    return true;
+  }
   void *hand = gameecs::handItemContainer(player);
   return hand && setInventorySlot(hand, offhandSlotIndex(player), item);
 }
@@ -387,9 +392,7 @@ bool isTotemName(std::string identifier) {
 }
 
 bool isTotem(void *stack) {
-  // Пустой слот может сохранять указатель на старый предмет: без проверки
-  // count такой слот принимался за тотем, и AutoSwap выбирал пустую клетку.
-  if (!stack || isEmptyStack(stack)) return false;
+  if (!stack) return false;
   // Оба способа проверяются всегда: getDescriptionId может вернуть непустой,
   // но не тот identifier (descriptor/локализованное имя).
   if (isTotemName(itemIdentifier(stack))) return true;
@@ -432,20 +435,21 @@ void dumpInventory(void *player, void *inventory) {
   for (int slot = 0; slot < count && slot < 64; ++slot) {
     const uintptr_t stack = begin + slot * kItemStackSize;
     const std::string name = itemIdentifier(reinterpret_cast<void *>(stack));
-    unsigned char head[0x30]{};
+    unsigned char head[0xA0]{};
     aimbot::mem::read(stack, head, sizeof(head));
     const unsigned int c22 = head[0x22];
     const unsigned int c23 = head[0x23];
     const unsigned int u24 = static_cast<unsigned int>(head[0x24]) |
                              (static_cast<unsigned int>(head[0x25]) << 8);
-    const int32_t net = *reinterpret_cast<const int32_t *>(head + 0x84);
+    const int32_t net = *reinterpret_cast<const int32_t *>(head + 0x80);
+    const unsigned int tag = head[0x90];
     if (!name.empty() || c22 != 0 || c23 != 0) {
       diagLog(kTag,
-              "slot %d = %s c22=%u c23=%u u24=%u item=0x%llx net=%d",
+              "slot %d = %s c22=%u c23=%u u24=%u item=0x%llx net=%d tag=%u",
               slot, name.empty() ? "<none>" : name.c_str(), c22, c23, u24,
               static_cast<unsigned long long>(
                   *reinterpret_cast<const uint64_t *>(head + 0x08)),
-              net);
+              net, tag);
     }
   }
 }
@@ -695,22 +699,35 @@ bool serverStackId(const void *stack, int32_t &id) {
   return true;
 }
 
+bool hasServerStack(const void *stack) {
+  int32_t id = 0;
+  return serverStackId(stack, id) && id > 0;
+}
+
 bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot,
                   const void *stack) {
   std::memset(&out, 0, sizeof(out));
   out.container = container;
   out.slot = slot;
-  if (!stack || stackCount(stack) == 0) return true;
+  if (!stack) return true;
   uint8_t tag = 1;
   if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetIdTag,
-                         tag) ||
-      tag != 0) {
+                         tag)) {
+    return false;
+  }
+  // Сервер может скрывать count, но network id остаётся настоящим. Поэтому
+  // копируем id даже для локально пустого стака, как это делает copyNetId.
+  if (tag == 0) {
+    return aimbot::mem::read(
+        reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
+        out.netId.bytes, sizeof(out.netId.bytes));
+  }
+  if (stackCount(stack) != 0) {
     diagLog(kTag, "fillSlotInfo: predicted network id tag=%u",
             static_cast<unsigned>(tag));
     return false;
   }
-  return aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackNetId,
-                           out.netId.bytes, sizeof(out.netId.bytes));
+  return true;
 }
 
 void setServerStack(void *stack, const SlotResult &result) {
@@ -1069,10 +1086,14 @@ void finishPendingLocked(const char *reason) {
           : false;
   if (task.response == 0 && task.firstResult.present &&
       task.secondResult.present) {
-    const int expectedFirst = task.secondCount;
-    const int expectedSecond = task.firstCount;
-    accepted = task.firstResult.count == expectedFirst &&
-               task.secondResult.count == expectedSecond;
+    if (task.firstCount == 0 && task.secondCount == 0) {
+      accepted = true; // counts hidden by the server, trust the response
+    } else {
+      const int expectedFirst = task.secondCount;
+      const int expectedSecond = task.firstCount;
+      accepted = task.firstResult.count == expectedFirst &&
+                 task.secondResult.count == expectedSecond;
+    }
   }
   void *first = task.kind == Pending::On
                     ? itemAt(task.inventory, task.sourceSlot)
@@ -1220,8 +1241,16 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
     diagLog(kTag, "begin: missing stack first=%p second=%p", first, second);
     return false;
   }
-  if (stackCount(first) == 0 && stackCount(second) == 0) {
-    diagLog(kTag, "begin: both stacks empty");
+  const bool firstUsable =
+      stackCount(first) > 0 || hasServerStack(first);
+  const bool secondUsable =
+      stackCount(second) > 0 || hasServerStack(second);
+  if (!firstUsable && !secondUsable) {
+    diagLog(kTag, "begin: both stacks empty (no count, no server id)");
+    return false;
+  }
+  if (!firstUsable) {
+    diagLog(kTag, "begin: source has no server stack id");
     return false;
   }
   void *client = ClientBridge::instance().getClientInstance();
@@ -1529,7 +1558,9 @@ void InventorySwap::update() {
   }
 
   if (pending == Pending::On) {
-    if (isTotem(const_cast<void *>(hand))) {
+    void *handTotem = const_cast<void *>(hand);
+    if (isTotem(handTotem) &&
+        (stackCount(handTotem) > 0 || hasServerStack(handTotem))) {
       if (g_originalSlot.load(std::memory_order_relaxed) < 0) {
         const int empty = findEmptySlot(inventory, -1);
         if (empty >= 0) g_originalSlot.store(empty, std::memory_order_relaxed);
@@ -1540,7 +1571,8 @@ void InventorySwap::update() {
     int source = -1;
     for (int slot = 0; slot < static_cast<int>(kMaxSlots); ++slot) {
       void *candidate = itemAt(inventory, slot);
-      if (candidate && stackCount(candidate) > 0 && isTotem(candidate)) {
+      if (candidate && isTotem(candidate) &&
+          (stackCount(candidate) > 0 || hasServerStack(candidate))) {
         source = slot;
         break;
       }
@@ -1558,7 +1590,9 @@ void InventorySwap::update() {
   }
 
   int original = g_originalSlot.load(std::memory_order_relaxed);
-  if (!isTotem(const_cast<void *>(hand))) {
+  void *handTotem = const_cast<void *>(hand);
+  if (!(isTotem(handTotem) &&
+        (stackCount(handTotem) > 0 || hasServerStack(handTotem)))) {
     g_originalSlot.store(-1, std::memory_order_relaxed);
     g_lastResult.store(2, std::memory_order_relaxed);
     g_status.store(0, std::memory_order_relaxed);
