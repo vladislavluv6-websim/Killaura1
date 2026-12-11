@@ -430,9 +430,23 @@ void dumpInventory(void *player, void *inventory) {
   const int count = static_cast<int>((end - begin) / kItemStackSize);
   diagLog(kTag, "inventory slots=%d", count);
   for (int slot = 0; slot < count && slot < 64; ++slot) {
-    const std::string name = itemIdentifier(
-        reinterpret_cast<void *>(begin + slot * kItemStackSize));
-    if (!name.empty()) diagLog(kTag, "slot %d = %s", slot, name.c_str());
+    const uintptr_t stack = begin + slot * kItemStackSize;
+    const std::string name = itemIdentifier(reinterpret_cast<void *>(stack));
+    unsigned char head[0x30]{};
+    aimbot::mem::read(stack, head, sizeof(head));
+    const unsigned int c22 = head[0x22];
+    const unsigned int c23 = head[0x23];
+    const unsigned int u24 = static_cast<unsigned int>(head[0x24]) |
+                             (static_cast<unsigned int>(head[0x25]) << 8);
+    const int32_t net = *reinterpret_cast<const int32_t *>(head + 0x84);
+    if (!name.empty() || c22 != 0 || c23 != 0) {
+      diagLog(kTag,
+              "slot %d = %s c22=%u c23=%u u24=%u item=0x%llx net=%d",
+              slot, name.empty() ? "<none>" : name.c_str(), c22, c23, u24,
+              static_cast<unsigned long long>(
+                  *reinterpret_cast<const uint64_t *>(head + 0x08)),
+              net);
+    }
   }
 }
 
