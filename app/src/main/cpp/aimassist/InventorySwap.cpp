@@ -249,7 +249,7 @@ bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender);
 void notifyOffhand(void *player);
 void advanceHiddenSession();
-bool beginPendingSwap(void *player, int inventorySlot, Pending kind);
+bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending kind);
 void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
   // BDS/1.26 uses CombinedHotbarAndInventory for the whole 0..35 player
   // inventory, exactly like the vanilla container UI path.
@@ -1219,7 +1219,7 @@ void advanceHiddenSession() {
   finishPendingLocked("terminal");
 }
 
-bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
+bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending kind) {
   if (!player || inventorySlot < 0 ||
       inventorySlot >= static_cast<int>(kMaxSlots)) {
     return false;
@@ -1228,7 +1228,6 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
       nowMs() < g_session.lateUntil) {
     return false;
   }
-  void *inventory = playerInventory(player);
   if (!inventory) {
     diagLog(kTag, "begin: inventory unavailable");
     return false;
@@ -1242,8 +1241,26 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
     diagLog(kTag, "begin: missing stack first=%p second=%p", first, second);
     return false;
   }
+  uint8_t firstTag = 0xFF;
+  uint8_t secondTag = 0xFF;
+  int32_t firstNet = 0;
+  int32_t secondNet = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetIdTag,
+                    firstTag);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetIdTag,
+                    secondTag);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetId,
+                    firstNet);
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetId,
+                    secondNet);
+  diagLog(kTag,
+          "begin: kind=%d slot=%d first=%p c=%d tag=%u net=%d second=%p c=%d "
+          "tag=%u net=%d",
+          static_cast<int>(kind), inventorySlot, first, stackCount(first),
+          static_cast<unsigned>(firstTag), firstNet, second, stackCount(second),
+          static_cast<unsigned>(secondTag), secondNet);
   const bool firstUsable =
-      stackCount(first) > 0 || hasServerStack(first);
+      isTotem(first) || stackCount(first) > 0 || hasServerStack(first);
   const bool secondUsable =
       stackCount(second) > 0 || hasServerStack(second);
   if (!firstUsable && !secondUsable) {
@@ -1590,7 +1607,7 @@ void InventorySwap::update() {
       return;
     }
     diagLog(kTag, "scan: selected totem slot=%d", source);
-    if (!beginPendingSwap(player, source, Pending::On)) {
+    if (!beginPendingSwap(player, inventory, source, Pending::On)) {
       diagLog(kTag, "begin swap on failed slot=%d", source);
       setError(-2);
     }
@@ -1612,7 +1629,7 @@ void InventorySwap::update() {
     setError(-2);
     return;
   }
-  if (!beginPendingSwap(player, original, Pending::Off)) {
+  if (!beginPendingSwap(player, inventory, original, Pending::Off)) {
     diagLog(kTag, "begin swap off failed slot=%d", original);
     setError(-2);
   }
