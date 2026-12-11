@@ -962,18 +962,31 @@ bool submitPendingRequestLocked() {
     diagLog(kTag, "submit: stacks are not server-authoritative");
     return false;
   }
+  // Use the game's own request builder: it normalizes the combined player
+  // inventory (12) into the wire Hotbar/Inventory containers and allocates a
+  // correctly tagged Swap variant. Hand-built packets bypassed that
+  // normalization and were rejected by the server.
+  void *client = ClientBridge::instance().getClientInstance();
+  const uintptr_t builderVtable = g_session.base + kRequestBuilderVtable;
+  void *builder = findRequestBuilder(task.player, builderVtable);
+  if (!builder) builder = findRequestBuilder(client, builderVtable);
+  if (!builder) {
+    diagLog(kTag, "submit: request builder not found player=%p client=%p",
+            task.player, client);
+    return false;
+  }
+  const uint8_t firstContainer = task.kind == Pending::On ? 12 : kContainerOffhand;
+  const uint8_t secondContainer = task.kind == Pending::On ? kContainerOffhand : 12;
   ItemStackRequestSlotInfo src{};
   ItemStackRequestSlotInfo dst{};
-  if (!fillSlotInfo(src, task.firstContainer, task.firstRequestSlot, first) ||
-      !fillSlotInfo(dst, task.secondContainer, task.secondRequestSlot,
-                    second)) {
+  if (!fillSlotInfo(src, firstContainer, task.firstRequestSlot, first) ||
+      !fillSlotInfo(dst, secondContainer, task.secondRequestSlot, second)) {
     diagLog(kTag, "submit: slot info read failed");
     return false;
   }
-
   void *action = nullptr;
-  reinterpret_cast<MakeSwapActionFn>(
-      g_session.base + kMakeSwapAction)(&action, &src, &dst);
+  reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
+      &action, &src, &dst);
   if (!action) {
     diagLog(kTag, "submit: action allocation failed");
     return false;
@@ -981,40 +994,40 @@ bool submitPendingRequestLocked() {
   auto *actionBytes = static_cast<unsigned char *>(action);
   actionBytes[0x58] = 2;
 
-  auto *data = static_cast<unsigned char *>(std::malloc(0x48));
-  void *packet = nullptr;
-  bool sent = false;
-  if (data && g_session.sender) {
-    std::memset(data, 0, 0x48);
-    *reinterpret_cast<uintptr_t *>(data) = kRequestDataVtable;
-    *reinterpret_cast<int32_t *>(data + 0x08) = task.request;
-    *reinterpret_cast<int32_t *>(data + 0x40) = -1;
-    *reinterpret_cast<void **>(data + 0x10) = action;
-    *reinterpret_cast<void **>(data + 0x18) = actionBytes + 0x60;
-    *reinterpret_cast<void **>(data + 0x20) = actionBytes + 0x60;
-    packet = createRawPacket(g_session.base, kItemStackRequestCtor,
-                             kItemStackRequestSize);
-    if (packet) {
-      auto *bytes = static_cast<unsigned char *>(packet);
-      *reinterpret_cast<void **>(bytes + 0x30) = data;
-      *reinterpret_cast<void **>(bytes + 0x38) = data + 0x48;
-      *reinterpret_cast<void **>(bytes + 0x40) = data + 0x48;
-      *reinterpret_cast<int32_t *>(bytes + 0x48) = 5;
-      sent = sendToServer(g_session.sender, packet);
-    }
-  }
-  std::free(packet);
-  if (!sent) {
-    diagLog(kTag, "submit: send failed req=%d", task.request);
+  auto *initRequest = reinterpret_cast<InitRequestFn>(g_session.base + kInitRequest);
+  initRequest(builder, 1);
+  uintptr_t data = 0;
+  int32_t requestId = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, data) ||
+      !aimbot::mem::isPlausiblePointer(data) ||
+      !aimbot::mem::read(data + 0x08, requestId) || requestId == 0) {
+    diagLog(kTag, "submit: init failed builder=%p data=%p", builder,
+            reinterpret_cast<void *>(data));
     return false;
   }
+  task.request = requestId;
+  reinterpret_cast<AddRequestActionFn>(g_session.base + kAddRequestAction)(
+      builder, &action);
+  if (action) {
+    diagLog(kTag, "submit: action rejected type=%u",
+            static_cast<unsigned>(static_cast<unsigned char *>(action)[0x58]));
+    return false;
+  }
+  uint8_t gate = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
+  if (gate == 0) {
+    aimbot::mem::write(reinterpret_cast<uintptr_t>(builder) + 0x08,
+                       static_cast<uint8_t>(1));
+  }
+  reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
+  reinterpret_cast<RequestLifecycleFn>(g_session.base + kFlushRequests)(builder);
   task.submitted = true;
   task.submittedAt = nowMs();
   diagLog(kTag,
-          "submit: req=%d first=%u/%u id=%d second=%u/%u id=%d sent=%d",
-          task.request, task.firstContainer, task.firstRequestSlot, firstId,
-          task.secondContainer, task.secondRequestSlot, secondId,
-          sent ? 1 : 0);
+          "submit: req=%d builder=%p data=%p first=%u/%u id=%d second=%u/%u id=%d",
+          task.request, builder, reinterpret_cast<void *>(data), firstContainer,
+          task.firstRequestSlot, firstId, secondContainer, task.secondRequestSlot,
+          secondId);
   return true;
 }
 
@@ -1205,20 +1218,15 @@ bool beginPendingSwap(void *player, int inventorySlot, Pending kind) {
   task.request = g_nextRequest;
   g_nextRequest -= 2;
   if (g_nextRequest < -1000000000) g_nextRequest = -1000001;
-  // ItemStackRequest wire enum: the builder maps the combined player
-  // inventory to Hotbar (28) / Inventory (29); sending the legacy combine
-  // value 12 directly is rejected by the 1.26.60 server.
-  const uint8_t inventoryContainer =
-      inventorySlot < 9 ? kContainerHotbar : kContainerInventory;
   if (kind == Pending::On) {
-    task.firstContainer = inventoryContainer;
+    task.firstContainer = 12;
     task.firstRequestSlot = static_cast<uint8_t>(inventorySlot);
     task.secondContainer = kContainerOffhand;
     task.secondRequestSlot = kOffhandRequestSlot;
   } else {
     task.firstContainer = kContainerOffhand;
     task.firstRequestSlot = kOffhandRequestSlot;
-    task.secondContainer = inventoryContainer;
+    task.secondContainer = 12;
     task.secondRequestSlot = static_cast<uint8_t>(inventorySlot);
   }
   if (!snapshotStack(first, task.firstBefore) ||
