@@ -244,6 +244,7 @@ bool fillSlotInfo(ItemStackRequestSlotInfo &out, uint8_t container, uint8_t slot
 void *findPacketSender(void *client, uintptr_t base);
 bool serverStackId(const void *stack, int32_t &id);
 bool hasServerStack(const void *stack);
+int stackCount(const void *stack);
 bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender);
 void notifyOffhand(void *player);
