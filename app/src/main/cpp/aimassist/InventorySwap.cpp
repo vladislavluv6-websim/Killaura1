@@ -1107,7 +1107,6 @@ bool submitPendingRequestLocked() {
     diagLog(kTag, "submit: action allocation failed");
     return false;
   }
-  static_cast<unsigned char *>(action)[0x58] = 2; // Swap variant tag
   auto *initRequest =
       reinterpret_cast<InitRequestFn>(g_session.base + kInitRequest);
   initRequest(builder, 1);
