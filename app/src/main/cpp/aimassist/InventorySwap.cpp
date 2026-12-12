@@ -6,6 +6,7 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -574,6 +575,21 @@ bool serverStackHasFragment(const ServerStack &entry,
   if (entry.name.find(fragment) != std::string::npos) return true;
   const uintptr_t desc = reinterpret_cast<uintptr_t>(entry.desc.data());
   return scanPointerGraph(desc, entry.desc.size(), fragment, 2, 128);
+}
+
+// The script's name filter must never match a potion/crossbow: only stacks
+// whose identifier really is the Totem of Undying are eligible.
+bool serverStackIsTotem(const ServerStack &entry) {
+  if (!entry.present) return false;
+  if (isTotemName(entry.name)) return true;
+  std::string lower = entry.name;
+  for (char &ch : lower) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return lower.find("totem") != std::string::npos ||
+         lower.find("undying") != std::string::npos ||
+         lower.find("тотем") != std::string::npos ||
+         lower.find("бессмерт") != std::string::npos;
 }
 
 bool equippedTotemIsExpected(void *player) {
@@ -2121,7 +2137,13 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
                   *reinterpret_cast<int32_t *>(entry.desc.data() + 0x18);
               entry.holder = *reinterpret_cast<uintptr_t *>(
                   entry.desc.data() + kItemStackItem);
-              entry.name = gameecs::stackItemName(descPtr);
+              entry.name = gameecs::descriptorItemName(descPtr);
+              if (entry.name.empty()) {
+                void *lp = ClientBridge::instance().getLocalPlayer();
+                void *inv = lp ? playerInventory(lp) : nullptr;
+                void *local = inv ? itemAt(inv, static_cast<int>(i)) : nullptr;
+                if (local) entry.name = itemIdentifier(local);
+              }
               entry.present = entry.count > 0 || entry.netId > 0;
               if (entry.present) {
                 diagLog(kTag,
@@ -2143,7 +2165,14 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
                   *reinterpret_cast<int32_t *>(entry.desc.data() + 0x18);
               entry.holder = *reinterpret_cast<uintptr_t *>(
                   entry.desc.data() + kItemStackItem);
-              entry.name = gameecs::stackItemName(descPtr);
+              entry.name = gameecs::descriptorItemName(descPtr);
+              if (entry.name.empty()) {
+                void *lp = ClientBridge::instance().getLocalPlayer();
+                const void *local = lp ? offhandItem(lp) : nullptr;
+                if (local) {
+                  entry.name = itemIdentifier(const_cast<void *>(local));
+                }
+              }
               entry.present = entry.count > 0 || entry.netId > 0;
               diagLog(kTag,
                       "desc offhand count=%d net=%d name=%s holder=%llx",
@@ -2312,16 +2341,21 @@ void InventorySwap::update() {
     const std::string fragA(kFragmentA);
     const std::string fragB(kFragmentB);
     void *offhandStack = const_cast<void *>(hand);
-    const bool offA = serverStackHasFragment(g_serverOffhand, fragA) ||
-                      stackHasFragment(offhandStack, fragA);
-    const bool offB = serverStackHasFragment(g_serverOffhand, fragB) ||
-                      stackHasFragment(offhandStack, fragB);
+    const bool offIsTotem =
+        (offhandStack && isTotem(offhandStack)) ||
+        serverStackIsTotem(g_serverOffhand);
+    const bool offA = offIsTotem &&
+                      (serverStackHasFragment(g_serverOffhand, fragA) ||
+                       stackHasFragment(offhandStack, fragA));
+    const bool offB = offIsTotem &&
+                      (serverStackHasFragment(g_serverOffhand, fragB) ||
+                       stackHasFragment(offhandStack, fragB));
 
     const auto findKey = [&](const std::string &key, int exclude) -> int {
       for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
         if (i == exclude) continue;
         const ServerStack &entry = g_serverInv[i];
-        if (!entry.present) continue;
+        if (!entry.present || !serverStackIsTotem(entry)) continue;
         if (serverStackHasFragment(entry, key)) {
           diagLog(kTag, "scan server slot=%d net=%d name=%s key=%s", i,
                   entry.netId, entry.name.c_str(), key.c_str());
@@ -2331,7 +2365,7 @@ void InventorySwap::update() {
       for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
         if (i == exclude) continue;
         void *candidate = itemAt(inventory, i);
-        if (!candidate) continue;
+        if (!candidate || !isTotem(candidate)) continue;
         if (stackHasFragment(candidate, key)) {
           diagLog(kTag, "scan local slot=%d name=%s key=%s", i,
                   itemIdentifier(candidate).c_str(), key.c_str());
@@ -2343,12 +2377,8 @@ void InventorySwap::update() {
     const auto findTotem = [&](int exclude) -> int {
       for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
         const ServerStack &entry = g_serverInv[i];
-        if (i == exclude || !entry.present) continue;
-        if (entry.name.find("totem") != std::string::npos ||
-            serverStackHasFragment(entry, "totem_of_undying") ||
-            serverStackHasFragment(entry, "totem")) {
-          return i;
-        }
+        if (i == exclude || !serverStackIsTotem(entry)) continue;
+        return i;
       }
       for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
         if (i == exclude) continue;
@@ -2396,6 +2426,19 @@ void InventorySwap::update() {
         return;
       }
     }
+    if (source >= 0 &&
+        source < static_cast<int>(g_serverInv.size()) &&
+        g_serverInv[source].present) {
+      const ServerStack &src = g_serverInv[source];
+      void *localSrc = inventory ? itemAt(inventory, source) : nullptr;
+      if (!serverStackIsTotem(src) && !(localSrc && isTotem(localSrc))) {
+        diagLog(kTag,
+                "scan: refusing non-totem source slot=%d name=%s net=%d",
+                source, src.name.c_str(), src.netId);
+        setError(-1);
+        return;
+      }
+    }
     g_pendingSide = targetSide;
     const int32_t srcNet =
         source >= 0 && source < static_cast<int>(g_serverInv.size()) &&
@@ -2416,10 +2459,7 @@ void InventorySwap::update() {
   const bool offhandHasTarget =
       (handTotem && isTotem(handTotem) &&
        (stackCount(handTotem) > 0 || hasServerStack(handTotem))) ||
-      serverStackHasFragment(g_serverOffhand, std::string(kFragmentA)) ||
-      serverStackHasFragment(g_serverOffhand, std::string(kFragmentB)) ||
-      (g_serverOffhand.present &&
-       g_serverOffhand.name.find("totem") != std::string::npos);
+      serverStackIsTotem(g_serverOffhand);
   if (!offhandHasTarget) {
     g_originalSlot.store(-1, std::memory_order_relaxed);
     g_lastResult.store(2, std::memory_order_relaxed);

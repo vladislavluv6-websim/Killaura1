@@ -42,6 +42,8 @@ float readHealth(void *actor);
 std::string offhandItemName(void *actor);
 // Безопасный способ чтения идентификатора из ItemStack, тот же что у ESP.
 std::string stackItemName(uintptr_t stack);
+// Идентификатор из сетевого ItemStack-дескриптора InventoryContent (0x50).
+std::string descriptorItemName(uintptr_t descriptor);
 // Основной контейнер руки/инвентаря из ActorEquipmentComponent::hand.
 void *handItemContainer(void *actor);
 // ItemStack* из hand-контейнера (0 — основная рука, 1 — offhand).
