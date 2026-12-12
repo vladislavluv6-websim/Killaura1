@@ -1235,10 +1235,7 @@ bool submitPendingRequestLocked() {
   }
   uint8_t gate = 0;
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
-  if (gate == 0) {
-    aimbot::mem::write(reinterpret_cast<uintptr_t>(builder) + 0x08,
-                       static_cast<uint8_t>(1));
-  }
+  diagLog(kTag, "submit: builder gate byte=%u (no longer forced)", gate);
   reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
   {
     unsigned char dump[0x48]{};
@@ -1670,6 +1667,17 @@ void noteNativeOutgoing(void *packet) {
   if (id == 0x21) {
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, action);
     if (action != kPlayerActionOpenInventory) return;
+    int64_t target = 0;
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x38, target);
+    unsigned char raw[0x48]{};
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(packet), raw, sizeof(raw));
+    diagLog(kTag,
+            "native open action=%u target=%lld bytes30=%02x%02x%02x%02x%02x%02x "
+            "%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x",
+            static_cast<unsigned>(action), static_cast<long long>(target),
+            raw[0x30], raw[0x31], raw[0x32], raw[0x33], raw[0x34], raw[0x35],
+            raw[0x36], raw[0x37], raw[0x38], raw[0x39], raw[0x3a], raw[0x3b],
+            raw[0x3c], raw[0x3d], raw[0x3e], raw[0x3f]);
   } else if (id != 0x2f) {
     return;
   }
