@@ -137,6 +137,7 @@ struct PendingSwap {
   void *player = nullptr;
   void *inventory = nullptr;
   int sourceSlot = -1; // inventory slot, also restore destination
+  int destSlot = -2;   // >=0: main-hand test destination slot, -2: offhand
   uint8_t firstContainer = 0;
   uint8_t firstRequestSlot = 0;
   uint8_t secondContainer = 0;
@@ -251,7 +252,8 @@ bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender, uint8_t container);
 void notifyOffhand(void *player);
 void advanceHiddenSession();
-bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending kind);
+bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
+                        Pending kind, int destSlot);
 void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
   // BDS/1.26 uses CombinedHotbarAndInventory for the whole 0..35 player
   // inventory, exactly like the vanilla container UI path.
@@ -366,6 +368,44 @@ int offhandSlotIndex(void *player) {
 
 const void *offhandItem(void *player) {
   return gameecs::handItemStack(player, offhandSlotIndex(player));
+}
+
+int selectedMainSlot(void *player, void *inventory) {
+  if (!player || !inventory) return -1;
+  const void *hand = gameecs::handItemStack(player, 0);
+  if (!hand) return -1;
+  for (int slot = 0; slot < static_cast<int>(kMaxSlots); ++slot) {
+    if (itemAt(inventory, slot) == hand) return slot;
+  }
+  uintptr_t handItem = 0;
+  uint16_t handAux = 0;
+  int32_t handNet = 0;
+  const bool handHasNet = serverStackId(hand, handNet);
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(hand) + kItemStackItem,
+                         handItem) ||
+      !aimbot::mem::read(reinterpret_cast<uintptr_t>(hand) + kItemStackAux,
+                         handAux)) {
+    return -1;
+  }
+  for (int slot = 0; slot < static_cast<int>(kMaxSlots); ++slot) {
+    void *stack = itemAt(inventory, slot);
+    if (!stack) continue;
+    uintptr_t item = 0;
+    uint16_t aux = 0;
+    int32_t net = 0;
+    if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackItem,
+                           item) ||
+        !aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + kItemStackAux,
+                           aux)) {
+      continue;
+    }
+    if (item != handItem || aux != handAux) continue;
+    if (stackCount(stack) != stackCount(hand)) continue;
+    if (serverStackId(stack, net) != handHasNet) continue;
+    if (handHasNet && net != handNet) continue;
+    return slot;
+  }
+  return -1;
 }
 
 bool equipOffhand(void *player, const void *item) {
@@ -1056,7 +1096,9 @@ bool submitPendingRequestLocked() {
                     ? itemAt(task.inventory, task.sourceSlot)
                     : const_cast<void *>(offhandItem(task.player));
   void *second = task.kind == Pending::On
-                     ? const_cast<void *>(offhandItem(task.player))
+                     ? (task.destSlot >= 0
+                            ? itemAt(task.inventory, task.destSlot)
+                            : const_cast<void *>(offhandItem(task.player)))
                      : itemAt(task.inventory, task.sourceSlot);
   if (!first || !second) {
     diagLog(kTag, "submit: missing slot first=%p second=%p", first, second);
@@ -1209,7 +1251,9 @@ void finishPendingLocked(const char *reason) {
                     ? itemAt(task.inventory, task.sourceSlot)
                     : const_cast<void *>(offhandItem(task.player));
   void *second = task.kind == Pending::On
-                     ? const_cast<void *>(offhandItem(task.player))
+                     ? (task.destSlot >= 0
+                            ? itemAt(task.inventory, task.destSlot)
+                            : const_cast<void *>(offhandItem(task.player)))
                      : itemAt(task.inventory, task.sourceSlot);
   if (accepted && first && second) {
     // The native request builder may already have applied its local
@@ -1302,7 +1346,9 @@ void advanceHiddenSession() {
                       ? itemAt(task.inventory, task.sourceSlot)
                       : const_cast<void *>(offhandItem(task.player));
     void *second = task.kind == Pending::On
-                       ? const_cast<void *>(offhandItem(task.player))
+                       ? (task.destSlot >= 0
+                              ? itemAt(task.inventory, task.destSlot)
+                              : const_cast<void *>(offhandItem(task.player)))
                        : itemAt(task.inventory, task.sourceSlot);
     if (!first || !second ||
         !sameStackContent(first, task.firstBefore.data()) ||
@@ -1359,7 +1405,8 @@ void advanceHiddenSession() {
   finishPendingLocked("terminal");
 }
 
-bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending kind) {
+bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
+                        Pending kind, int destSlot) {
   if (!player || inventorySlot < 0 ||
       inventorySlot >= static_cast<int>(kMaxSlots)) {
     return false;
@@ -1375,7 +1422,8 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending 
   void *first = kind == Pending::On ? itemAt(inventory, inventorySlot)
                                     : const_cast<void *>(offhandItem(player));
   void *second = kind == Pending::On
-                     ? const_cast<void *>(offhandItem(player))
+                     ? (destSlot >= 0 ? itemAt(inventory, destSlot)
+                                      : const_cast<void *>(offhandItem(player)))
                      : itemAt(inventory, inventorySlot);
   if (!first || !second) {
     diagLog(kTag, "begin: missing stack first=%p second=%p", first, second);
@@ -1439,6 +1487,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending 
   task.player = player;
   task.inventory = inventory;
   task.sourceSlot = inventorySlot;
+  task.destSlot = destSlot;
   task.ownsScreen = true;
   task.request = g_nextRequest;
   g_nextRequest -= 2;
@@ -1446,8 +1495,10 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending 
   if (kind == Pending::On) {
     task.firstContainer = inventorySlot < 9 ? 27 : 28;
     task.firstRequestSlot = static_cast<uint8_t>(inventorySlot);
-    task.secondContainer = kContainerOffhand;
-    task.secondRequestSlot = kOffhandRequestSlot;
+    task.secondContainer =
+        destSlot >= 0 ? 27 : kContainerOffhand;
+    task.secondRequestSlot =
+        destSlot >= 0 ? static_cast<uint8_t>(destSlot) : kOffhandRequestSlot;
   } else {
     task.firstContainer = kContainerOffhand;
     task.firstRequestSlot = kOffhandRequestSlot;
@@ -1747,7 +1798,13 @@ void InventorySwap::update() {
       return;
     }
     diagLog(kTag, "scan: selected totem slot=%d", source);
-    if (!beginPendingSwap(player, inventory, source, Pending::On)) {
+    const int sel = selectedMainSlot(player, inventory);
+    diagLog(kTag, "scan: selected main slot=%d", sel);
+    if (sel >= 0 && sel == source) {
+      setEquipped(source);
+      return;
+    }
+    if (!beginPendingSwap(player, inventory, source, Pending::On, sel)) {
       diagLog(kTag, "begin swap on failed slot=%d", source);
       setError(-2);
     }
@@ -1769,7 +1826,7 @@ void InventorySwap::update() {
     setError(-2);
     return;
   }
-  if (!beginPendingSwap(player, inventory, original, Pending::Off)) {
+  if (!beginPendingSwap(player, inventory, original, Pending::Off, -2)) {
     diagLog(kTag, "begin swap off failed slot=%d", original);
     setError(-2);
   }
