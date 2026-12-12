@@ -55,8 +55,8 @@ constexpr uintptr_t kItemStackNetIdValue = 0x88;
 constexpr uintptr_t kItemStackNetIdTag = 0x90;
 constexpr uint8_t kContainerHotbar = 28;
 constexpr uint8_t kContainerInventory = 29;
-constexpr uint8_t kContainerOffhand = 33;
-constexpr uint8_t kOffhandRequestSlot = 0;
+constexpr uint8_t kContainerOffhand = 34;
+constexpr uint8_t kOffhandRequestSlot = 1;
 
 // Legacy InventoryTransaction path. The game already knows how to build and
 // stamp the two actions when it owns the ItemStacks; reusing its own setters
@@ -1539,16 +1539,16 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   g_nextRequest -= 2;
   if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
   if (kind == Pending::On) {
-    task.firstContainer = inventorySlot < 9 ? 27 : 28;
+    task.firstContainer = 28;
     task.firstRequestSlot = static_cast<uint8_t>(inventorySlot);
     task.secondContainer =
-        destSlot >= 0 ? 27 : kContainerOffhand;
+        destSlot >= 0 ? 28 : kContainerOffhand;
     task.secondRequestSlot =
         destSlot >= 0 ? static_cast<uint8_t>(destSlot) : kOffhandRequestSlot;
   } else {
     task.firstContainer = kContainerOffhand;
     task.firstRequestSlot = kOffhandRequestSlot;
-    task.secondContainer = inventorySlot < 9 ? 27 : 28;
+    task.secondContainer = 28;
     task.secondRequestSlot = static_cast<uint8_t>(inventorySlot);
   }
   if (!snapshotStack(first, task.firstBefore) ||
