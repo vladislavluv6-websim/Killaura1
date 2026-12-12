@@ -1138,8 +1138,20 @@ bool submitPendingRequestLocked() {
   // action/data are logged to compare against the manual PacketSwap layout.
   void *client = ClientBridge::instance().getClientInstance();
   const uintptr_t builderVtable = g_session.base + kRequestBuilderVtable;
-  void *builder = findRequestBuilder(task.player, builderVtable);
+  void *builder = nullptr;
+  {
+    uintptr_t manager = 0;
+    if (readPointer(reinterpret_cast<uintptr_t>(task.player) + 0xAB8,
+                    manager) &&
+        manager) {
+      builder = findRequestBuilder(reinterpret_cast<void *>(manager),
+                                   builderVtable);
+      diagLog(kTag, "submit: builder via player+0xAB8 manager=%p builder=%p",
+              reinterpret_cast<void *>(manager), builder);
+    }
+  }
   if (!builder) builder = findRequestBuilder(client, builderVtable);
+  if (!builder) builder = findRequestBuilder(task.player, builderVtable);
   if (!builder) {
     diagLog(kTag, "submit: request builder not found player=%p client=%p",
             task.player, client);
@@ -1236,8 +1248,7 @@ bool submitPendingRequestLocked() {
   uint8_t gate = 0;
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
   diagLog(kTag, "submit: builder gate byte=%u (no longer forced)", gate);
-  // No TakeRequest: it removes the pending request, leaving Flush to send
-  // an empty action. Flush alone mirrors the game's own UI flow.
+  reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
   {
     unsigned char dump[0x48]{};
     aimbot::mem::read(data, dump, sizeof(dump));
