@@ -7,6 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <cstring>
@@ -46,6 +47,7 @@ constexpr uintptr_t kContainerCloseCtor = 0xC761048;
 constexpr size_t kContainerCloseSize = 0x68;
 constexpr uint8_t kPlayerActionOpenInventory = 6;
 constexpr uintptr_t kMakeSwapAction = 0x10134D28;
+constexpr uintptr_t kMakePlaceAction = 0x10134C50;
 constexpr uintptr_t kInitRequest = 0x1008E788;
 constexpr uintptr_t kAddRequestAction = 0x1008FA6C;
 constexpr uintptr_t kTakeRequest = 0x1008E948;
@@ -83,6 +85,9 @@ static_assert(sizeof(ItemStackRequestSlotInfo) == 0x28,
 
 using MakeSwapActionFn = void (*)(void **out, const ItemStackRequestSlotInfo *src,
                                   const ItemStackRequestSlotInfo *dst);
+using MakePlaceActionFn = void (*)(void **out, uint32_t count,
+                                   const ItemStackRequestSlotInfo *src,
+                                   const ItemStackRequestSlotInfo *dst);
 using InitRequestFn = void (*)(void *builder, uint8_t clientSide);
 using RequestLifecycleFn = void (*)(void *builder);
 using AddRequestActionFn = void (*)(void *builder, void **action);
@@ -512,6 +517,23 @@ void dumpInventory(void *player, void *inventory) {
               static_cast<unsigned long long>(
                   *reinterpret_cast<const uint64_t *>(head + 0x08)),
               net, tag);
+    }
+    if (!name.empty() && c22 != 0) {
+      uintptr_t holder = 0;
+      if (aimbot::mem::read(stack + 0x08, holder) &&
+          aimbot::mem::isPlausiblePointer(holder)) {
+        unsigned char hb[0x80]{};
+        if (aimbot::mem::read(holder, hb, sizeof(hb))) {
+          char hex[0x80 * 3 + 1]{};
+          size_t used = 0;
+          for (size_t i = 0; i < sizeof(hb) && used + 3 < sizeof(hex); ++i) {
+            used += static_cast<size_t>(
+                std::snprintf(hex + used, sizeof(hex) - used, "%02x", hb[i]));
+          }
+          diagLog(kTag, "holder slot=%d ptr=0x%llx %s", slot,
+                  static_cast<unsigned long long>(holder), hex);
+        }
+      }
     }
   }
 }
@@ -1166,8 +1188,19 @@ bool submitPendingRequestLocked() {
     return false;
   }
   void *action = nullptr;
-  reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
-      &action, &src, &dst);
+  // Empty destination is a Place, not a Swap. The server rejects a swap onto
+  // an empty slot; ProtoHax's MITM controller uses PlaceAction(count, src, dst)
+  // for exactly this case.
+  if (secondId == 0) {
+    const uint32_t count = static_cast<uint32_t>(
+        task.firstCount > 0 ? task.firstCount : 1);
+    reinterpret_cast<MakePlaceActionFn>(g_session.base + kMakePlaceAction)(
+        &action, count, &src, &dst);
+    diagLog(kTag, "submit: place action count=%u", count);
+  } else {
+    reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
+        &action, &src, &dst);
+  }
   if (!action) {
     diagLog(kTag, "submit: action allocation failed");
     return false;
@@ -1693,27 +1726,35 @@ void noteNativeOutgoing(void *packet) {
       aimbot::mem::read(dataBegin, data, sizeof(data));
       const uintptr_t ptrBegin = *reinterpret_cast<uintptr_t *>(data + 0x10);
       const uintptr_t ptrEnd = *reinterpret_cast<uintptr_t *>(data + 0x18);
-      uintptr_t actionPtr = ptrBegin;
-      unsigned char act[0x60]{};
-      if (actionPtr) {
-        aimbot::mem::read(actionPtr, act, sizeof(act));
-      }
+      const uintptr_t actionCount = (ptrEnd - ptrBegin) / 8;
       diagLog(kTag,
-              "out93 id=%d acts=%llu actv=%llx f8=%08x sc=%u ss=%u sn=%d dc=%u "
-              "ds=%u dn=%d v10=%llx v30=%llx v38=%llx",
+              "out93 id=%d acts=%llu actv=%llx v10=%llx v30=%llx v38=%llx",
               *reinterpret_cast<int32_t *>(data + 0x08),
-              static_cast<unsigned long long>((ptrEnd - ptrBegin) / 8),
-              static_cast<unsigned long long>(
-                  *reinterpret_cast<uint64_t *>(act)),
-              *reinterpret_cast<uint32_t *>(act + 8), act[0x10], act[0x1c],
-              *reinterpret_cast<int32_t *>(act + 0x20), act[0x38], act[0x44],
-              *reinterpret_cast<int32_t *>(act + 0x48),
+              static_cast<unsigned long long>(actionCount),
+              static_cast<unsigned long long>(ptrBegin),
               static_cast<unsigned long long>(
                   *reinterpret_cast<uint64_t *>(data + 0x10)),
               static_cast<unsigned long long>(
                   *reinterpret_cast<uint64_t *>(data + 0x30)),
               static_cast<unsigned long long>(
                   *reinterpret_cast<uint64_t *>(data + 0x38)));
+      const uintptr_t limit = actionCount < 16 ? actionCount : 16;
+      for (uintptr_t i = 0; i < limit; ++i) {
+        uintptr_t actionPtr = 0;
+        if (!aimbot::mem::read(ptrBegin + i * 8, actionPtr) || !actionPtr) {
+          continue;
+        }
+        unsigned char act[0x60]{};
+        aimbot::mem::read(actionPtr, act, sizeof(act));
+        diagLog(kTag,
+                "out93 act=%llu ptr=%llx f8=%08x sc=%u ss=%u sn=%d dc=%u "
+                "ds=%u dn=%d",
+                static_cast<unsigned long long>(i),
+                static_cast<unsigned long long>(actionPtr),
+                *reinterpret_cast<uint32_t *>(act + 8), act[0x10], act[0x1c],
+                *reinterpret_cast<int32_t *>(act + 0x20), act[0x38], act[0x44],
+                *reinterpret_cast<int32_t *>(act + 0x48));
+      }
     }
     return;
   }
