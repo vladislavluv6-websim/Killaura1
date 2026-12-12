@@ -1671,18 +1671,15 @@ void noteNativeOutgoing(void *packet) {
     if (dataBegin && dataEnd > dataBegin) {
       unsigned char data[0x48]{};
       aimbot::mem::read(dataBegin, data, sizeof(data));
-      const uintptr_t ptrBegin = *reinterpret_cast<uintptr_t *>(data + 0x30);
-      const uintptr_t ptrEnd = *reinterpret_cast<uintptr_t *>(data + 0x38);
-      uintptr_t actionPtr = 0;
-      if (ptrBegin && ptrEnd > ptrBegin) {
-        aimbot::mem::read(ptrBegin, actionPtr);
-      }
+      const uintptr_t ptrBegin = *reinterpret_cast<uintptr_t *>(data + 0x10);
+      const uintptr_t ptrEnd = *reinterpret_cast<uintptr_t *>(data + 0x18);
+      uintptr_t actionPtr = ptrBegin;
       unsigned char act[0x60]{};
       if (actionPtr) {
         aimbot::mem::read(actionPtr, act, sizeof(act));
       }
       diagLog(kTag,
-              "out93 id=%d ptrs=%llu actv=%llx f8=%08x sc=%u ss=%u sn=%d dc=%u "
+              "out93 id=%d acts=%llu actv=%llx f8=%08x sc=%u ss=%u sn=%d dc=%u "
               "ds=%u dn=%d v10=%llx v30=%llx v38=%llx",
               *reinterpret_cast<int32_t *>(data + 0x08),
               static_cast<unsigned long long>((ptrEnd - ptrBegin) / 8),
