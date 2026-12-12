@@ -55,7 +55,7 @@ constexpr uintptr_t kItemStackNetIdValue = 0x88;
 constexpr uintptr_t kItemStackNetIdTag = 0x90;
 constexpr uint8_t kContainerHotbar = 28;
 constexpr uint8_t kContainerInventory = 29;
-constexpr uint8_t kContainerOffhand = 34;
+constexpr uint8_t kContainerOffhand = 33;
 constexpr uint8_t kOffhandRequestSlot = 0;
 
 // Legacy InventoryTransaction path. The game already knows how to build and
@@ -970,12 +970,17 @@ void applyResponseEntry(const unsigned char *entry, int64_t now) {
         valid = false;
         break;
       }
+      const auto family = [](int c) {
+        if (c == 33 || c == 34) return 2;
+        if (c == 12 || c == 27 || c == 28 || c == 29) return 1;
+        return c;
+      };
       const auto matches = [&](int wanted, int wantedSlot) {
-        const bool sameContainer =
-            name == wanted || (wanted == 12 && (name == 28 || name == 29));
-        return sameContainer &&
-               (index == wantedSlot ||
-                (wanted == 34 && index == 0 && wantedSlot == 1));
+        if (family(name) != family(wanted)) return false;
+        if (index == wantedSlot) return true;
+        if (family(wanted) == 2 && index <= 1) return true;
+        if (wantedSlot >= 9 && index == wantedSlot - 9) return true;
+        return false;
       };
       const auto assign = [&](SlotResult &destination) {
         if (destination.present &&
@@ -1439,14 +1444,14 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot, Pending 
   g_nextRequest -= 2;
   if (g_nextRequest < -1000000000) g_nextRequest = -1000001;
   if (kind == Pending::On) {
-    task.firstContainer = 12;
+    task.firstContainer = inventorySlot < 9 ? 27 : 28;
     task.firstRequestSlot = static_cast<uint8_t>(inventorySlot);
     task.secondContainer = kContainerOffhand;
     task.secondRequestSlot = kOffhandRequestSlot;
   } else {
     task.firstContainer = kContainerOffhand;
     task.firstRequestSlot = kOffhandRequestSlot;
-    task.secondContainer = 12;
+    task.secondContainer = inventorySlot < 9 ? 27 : 28;
     task.secondRequestSlot = static_cast<uint8_t>(inventorySlot);
   }
   if (!snapshotStack(first, task.firstBefore) ||
