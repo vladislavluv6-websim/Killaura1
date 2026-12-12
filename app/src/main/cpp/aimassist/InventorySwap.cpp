@@ -1726,36 +1726,37 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
         aimbot::mem::isGameAddress(reinterpret_cast<void *>(getId))) {
       const int id = reinterpret_cast<GetPacketIdFn>(getId)(pkt);
       if (id == 0x31) {
-        unsigned char buf[0xD0]{};
+        unsigned char buf[0xB0]{};
         aimbot::mem::read(reinterpret_cast<uintptr_t>(pkt), buf, sizeof(buf));
-        diagLog(kTag,
-                "probe31 q88=%llx q90=%llx q98=%llx qa0=%llx qa8=%llx qb0=%llx "
-                "qb8=%llx b30=%u",
-                static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0x88)),
-                static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0x90)),
-                static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0x98)),
-                static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0xa0)),
-                static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0xa8)),
-                static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0xb0)),
-                static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0xb8)),
-                static_cast<unsigned>(buf[0x30]));
-        for (int off = 0x30; off < 0xC8; off += 8) {
-          const uintptr_t first = *reinterpret_cast<uintptr_t *>(buf + off);
-          const uintptr_t second =
-              *reinterpret_cast<uintptr_t *>(buf + off + 8);
-          if (first && second > first && (second - first) % 8 == 0 &&
-              second - first <= 0x2000) {
-            diagLog(kTag, "probe31 vec@+%x begin=%llx end=%llx bytes=%llu", off,
-                    static_cast<unsigned long long>(first),
-                    static_cast<unsigned long long>(second),
-                    static_cast<unsigned long long>(second - first));
+        const unsigned container = buf[0x30];
+        const uintptr_t begin = *reinterpret_cast<uintptr_t *>(buf + 0x90);
+        const uintptr_t end = *reinterpret_cast<uintptr_t *>(buf + 0x98);
+        if (begin && end > begin && (end - begin) % 0x50 == 0) {
+          const size_t count = (end - begin) / 0x50;
+          const size_t show = container == 0 ? 2 : 1;
+          for (size_t i = 0; i < count && i < show; ++i) {
+            unsigned char desc[0x50]{};
+            aimbot::mem::read(begin + i * 0x50, desc, sizeof(desc));
+            diagLog(kTag,
+                    "desc cont=%u slot=%zu q0=%llx q8=%llx i10=%u i18=%d q20=%llx "
+                    "i28=%d b30=%u i34=%d q38=%llx q40=%llx q48=%llx",
+                    container, i,
+                    static_cast<unsigned long long>(
+                        *reinterpret_cast<uint64_t *>(desc)),
+                    static_cast<unsigned long long>(
+                        *reinterpret_cast<uint64_t *>(desc + 8)),
+                    *reinterpret_cast<uint16_t *>(desc + 0x10),
+                    *reinterpret_cast<int32_t *>(desc + 0x18),
+                    static_cast<unsigned long long>(
+                        *reinterpret_cast<uint64_t *>(desc + 0x20)),
+                    *reinterpret_cast<int32_t *>(desc + 0x28), desc[0x30],
+                    *reinterpret_cast<int32_t *>(desc + 0x34),
+                    static_cast<unsigned long long>(
+                        *reinterpret_cast<uint64_t *>(desc + 0x38)),
+                    static_cast<unsigned long long>(
+                        *reinterpret_cast<uint64_t *>(desc + 0x40)),
+                    static_cast<unsigned long long>(
+                        *reinterpret_cast<uint64_t *>(desc + 0x48)));
           }
         }
       } else if (id == 0x32) {
