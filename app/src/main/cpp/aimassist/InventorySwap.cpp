@@ -56,7 +56,7 @@ constexpr uintptr_t kItemStackNetIdTag = 0x90;
 constexpr uint8_t kContainerHotbar = 28;
 constexpr uint8_t kContainerInventory = 29;
 constexpr uint8_t kContainerOffhand = 34;
-constexpr uint8_t kOffhandRequestSlot = 1;
+constexpr uint8_t kOffhandRequestSlot = 0;
 
 // Legacy InventoryTransaction path. The game already knows how to build and
 // stamp the two actions when it owns the ItemStacks; reusing its own setters
@@ -1121,6 +1121,8 @@ bool submitPendingRequestLocked() {
             dump[0x3a], dump[0x3b], dump[0x3c], dump[0x3d], dump[0x3e],
             dump[0x3f],
             *reinterpret_cast<int32_t *>(dump + 0x48));
+    diagLog(kTag, "dump slots srcslot=%u dstslot=%u srcc=%u dstc=%u",
+            dump[0x1c], dump[0x44], dump[0x10], dump[0x38]);
   }
   auto *initRequest =
       reinterpret_cast<InitRequestFn>(g_session.base + kInitRequest);
