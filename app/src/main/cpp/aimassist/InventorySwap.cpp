@@ -1755,6 +1755,10 @@ void advanceHiddenSession() {
   }
   if (!task.submitted && task.response < 0) {
     if (task.packetOnly) {
+      if (task.ownsScreen && !task.openAcknowledged) {
+        if (now - task.started < kOpenAckTimeoutMs) return;
+        diagLog(kTag, "direct open ack timeout, submitting without ack");
+      }
       if (!submitPendingRequestLocked()) task.response = 255;
     } else {
     if (!task.openAcknowledged && now - task.started < kOpenAckTimeoutMs) {
@@ -1963,7 +1967,9 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   task.inventory = inventory;
   task.sourceSlot = inventorySlot;
   task.destSlot = destSlot;
-  task.ownsScreen = !packetOnly;
+  // The userscript silently opens the player inventory before sending the
+  // direct swap; servers ignore ItemStackRequest with no inventory window.
+  task.ownsScreen = sender != nullptr;
   task.packetOnly = packetOnly;
   task.request = g_nextRequest;
   g_nextRequest -= 2;
@@ -2013,12 +2019,12 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   g_session.player = player;
   g_session.sender = sender;
   g_session.base = base;
-  g_session.open = !packetOnly;
+  g_session.open = task.ownsScreen;
   g_session.acknowledged = false;
   g_session.closeAckPending = false;
   g_session.lateUntil = 0;
   g_session.touched = task.started;
-  if (!packetOnly && sender) {
+  if (task.ownsScreen) {
     if (!openHiddenInventory(player, base, sender)) {
       diagLog(kTag, "begin: hidden open send failed");
       g_session = InventorySession{};
@@ -2027,6 +2033,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
     }
   } else {
     g_session.open = false;
+    diagLog(kTag, "begin: no packet sender, direct request without open");
   }
   diagLog(kTag, "pending swap kind=%d slot=%d req=%d", static_cast<int>(kind),
           inventorySlot, task.request);
