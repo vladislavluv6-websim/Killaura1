@@ -1183,13 +1183,7 @@ bool submitPendingRequestLocked() {
             reinterpret_cast<void *>(data));
     return false;
   }
-  task.request = -1500000001;
-  {
-    const int32_t packetSwapId = task.request;
-    aimbot::mem::write(data + 0x08, packetSwapId);
-    diagLog(kTag, "submit: builder id %d overridden to %d", requestId,
-            packetSwapId);
-  }
+  task.request = requestId;
   {
     unsigned char dump[0x48]{};
     aimbot::mem::read(data, dump, sizeof(dump));
@@ -1718,6 +1712,53 @@ extern "C" void inventorySendToServerDetour(void *self, void *packet) {
   if (g_sendToServerOriginal) g_sendToServerOriginal(self, packet);
 }
 
+extern "C" {
+using InventoryHandleFn = void (*)(void *, void *, void *, void **);
+InventoryHandleFn g_probeOriginals[8]{};
+void probeHandle(int idx, void *self, void *networkIdentifier,
+                 void *netEventCallback, void **packet) {
+  void *pkt = packet ? *packet : nullptr;
+  if (pkt) {
+    uintptr_t vtable = 0;
+    uintptr_t getId = 0;
+    if (aimbot::mem::read(reinterpret_cast<uintptr_t>(pkt), vtable) &&
+        aimbot::mem::read(vtable + 2 * sizeof(uintptr_t), getId) &&
+        aimbot::mem::isGameAddress(reinterpret_cast<void *>(getId))) {
+      const int id = reinterpret_cast<GetPacketIdFn>(getId)(pkt);
+      if (id == 0x31 || id == 0x32) {
+        unsigned char buf[0xC0]{};
+        aimbot::mem::read(reinterpret_cast<uintptr_t>(pkt), buf, sizeof(buf));
+        diagLog(kTag,
+                "probe idx=%d id=0x%x b30=%02x %02x %02x %02x q30=%llx q38=%llx "
+                "q40=%llx qa0=%llx qa8=%llx",
+                idx, id, buf[0x30], buf[0x31], buf[0x32], buf[0x33],
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x30)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x38)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x40)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0xa0)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0xa8)));
+      }
+    }
+  }
+  if (g_probeOriginals[idx]) {
+    g_probeOriginals[idx](self, networkIdentifier, netEventCallback, packet);
+  }
+}
+void inventoryProbe0(void *s, void *n, void *c, void **p) { probeHandle(0, s, n, c, p); }
+void inventoryProbe1(void *s, void *n, void *c, void **p) { probeHandle(1, s, n, c, p); }
+void inventoryProbe2(void *s, void *n, void *c, void **p) { probeHandle(2, s, n, c, p); }
+void inventoryProbe3(void *s, void *n, void *c, void **p) { probeHandle(3, s, n, c, p); }
+void inventoryProbe4(void *s, void *n, void *c, void **p) { probeHandle(4, s, n, c, p); }
+void inventoryProbe5(void *s, void *n, void *c, void **p) { probeHandle(5, s, n, c, p); }
+void inventoryProbe6(void *s, void *n, void *c, void **p) { probeHandle(6, s, n, c, p); }
+void inventoryProbe7(void *s, void *n, void *c, void **p) { probeHandle(7, s, n, c, p); }
+} // extern "C"
+
 void InventorySwap::installPacketHooks(uintptr_t libStart) {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   if (g_hooksInstalled) return;
@@ -1756,6 +1797,28 @@ void InventorySwap::installPacketHooks(uintptr_t libStart) {
   install(kLoopbackSendToServer,
           reinterpret_cast<void *>(&inventorySendToServerDetour),
           reinterpret_cast<void **>(&g_sendToServerOriginal), "sendToServer");
+  {
+    constexpr uintptr_t kProbeOffsets[8] = {0xcc52390, 0xcc52460, 0xcc524c8,
+                                            0xcc52530, 0xcc52598, 0xcc52600,
+                                            0xcc52668, 0xcc526d0};
+    void *probeDetours[8] = {
+        reinterpret_cast<void *>(&inventoryProbe0),
+        reinterpret_cast<void *>(&inventoryProbe1),
+        reinterpret_cast<void *>(&inventoryProbe2),
+        reinterpret_cast<void *>(&inventoryProbe3),
+        reinterpret_cast<void *>(&inventoryProbe4),
+        reinterpret_cast<void *>(&inventoryProbe5),
+        reinterpret_cast<void *>(&inventoryProbe6),
+        reinterpret_cast<void *>(&inventoryProbe7)};
+    for (int i = 0; i < 8; ++i) {
+      const int result =
+          pl::memory::hook(reinterpret_cast<void *>(libStart + kProbeOffsets[i]),
+                           probeDetours[i],
+                           reinterpret_cast<void **>(&g_probeOriginals[i]));
+      diagLog(kTag, "hook probe%d target=%p result=%d", i,
+              reinterpret_cast<void *>(libStart + kProbeOffsets[i]), result);
+    }
+  }
   g_hooksInstalled = allOk;
   g_hooksReady = allOk;
   diagLog(kTag, "packet hooks installed=%d", allOk ? 1 : 0);
