@@ -120,12 +120,13 @@ public class InventorySwapOverlay extends BaseOverlayButton {
     @Override
     protected void onButtonClick() {
         if (isActive) {
-            wantActive = false;
+            // Auto Talisman must re-check/re-equip on every press instead of
+            // toggling off: otherwise only every second press does anything.
+            wantActive = true;
             initPending = false;
-            InventorySwapMod.setEnabled(false);
-            isActive = false;
-            updateButtonState(false);
-            toast(R.string.auto_swap_restored);
+            resultAttempts = 0;
+            InventorySwapMod.setEnabled(true);
+            pollResult();
             return;
         }
         if (!isSupportedVersion()) {

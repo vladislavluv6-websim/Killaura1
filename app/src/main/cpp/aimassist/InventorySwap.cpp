@@ -2123,81 +2123,100 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
         if (begin && end > begin && (end - begin) % 0x50 == 0) {
           const size_t count = (end - begin) / 0x50;
           std::lock_guard<std::recursive_mutex> lock(g_mutex);
-          if (container == 0) {
-            for (size_t i = 0; i < g_serverInv.size(); ++i) {
-              g_serverInv[i] = ServerStack{};
-              if (i >= count) continue;
-              const uintptr_t descPtr = begin + i * 0x50;
-              ServerStack &entry = g_serverInv[i];
-              aimbot::mem::read(descPtr, entry.desc.data(),
-                                entry.desc.size());
-              entry.count = *reinterpret_cast<uint16_t *>(entry.desc.data() +
-                                                          0x10);
-              entry.netId =
-                  *reinterpret_cast<int32_t *>(entry.desc.data() + 0x18);
-              entry.holder = *reinterpret_cast<uintptr_t *>(
-                  entry.desc.data() + kItemStackItem);
-              entry.name = gameecs::descriptorItemName(descPtr);
-              if (entry.name.empty()) {
-                void *lp = ClientBridge::instance().getLocalPlayer();
-                void *inv = lp ? playerInventory(lp) : nullptr;
-                void *local = inv ? itemAt(inv, static_cast<int>(i)) : nullptr;
-                if (local) entry.name = itemIdentifier(local);
+          const auto copyDesc = [&](ServerStack &entry, uintptr_t descPtr,
+                                    int localIndex, bool offhandSlot) {
+            entry = ServerStack{};
+            aimbot::mem::read(descPtr, entry.desc.data(), entry.desc.size());
+            entry.count =
+                *reinterpret_cast<uint16_t *>(entry.desc.data() + 0x10);
+            entry.netId =
+                *reinterpret_cast<int32_t *>(entry.desc.data() + 0x18);
+            entry.holder = *reinterpret_cast<uintptr_t *>(
+                entry.desc.data() + kItemStackItem);
+            entry.name = gameecs::descriptorItemName(descPtr);
+            if (entry.name.empty()) {
+              void *lp = ClientBridge::instance().getLocalPlayer();
+              void *inv = lp ? playerInventory(lp) : nullptr;
+              void *local = nullptr;
+              if (offhandSlot) {
+                local = lp ? const_cast<void *>(offhandItem(lp)) : nullptr;
+              } else if (inv && localIndex >= 0) {
+                local = itemAt(inv, localIndex);
               }
-              entry.present = entry.count > 0 || entry.netId > 0;
+              if (local) entry.name = itemIdentifier(local);
+            }
+            entry.present = entry.count > 0 || entry.netId > 0;
+          };
+          const auto fillRange = [&](int baseSlot, size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+              const int slot = baseSlot + static_cast<int>(i);
+              if (slot < 0 || slot >= static_cast<int>(g_serverInv.size())) {
+                break;
+              }
+              ServerStack &entry = g_serverInv[slot];
+              copyDesc(entry, begin + i * 0x50, slot, false);
               if (entry.present) {
                 diagLog(kTag,
-                        "desc inv slot=%zu count=%d net=%d name=%s holder=%llx",
-                        i, entry.count, entry.netId, entry.name.c_str(),
+                        "desc inv slot=%d count=%d net=%d name=%s holder=%llx",
+                        slot, entry.count, entry.netId, entry.name.c_str(),
                         static_cast<unsigned long long>(entry.holder));
               }
             }
-          } else if (container == 119) {
-            g_serverOffhand = ServerStack{};
-            if (count > 0) {
-              const uintptr_t descPtr = begin;
-              ServerStack &entry = g_serverOffhand;
-              aimbot::mem::read(descPtr, entry.desc.data(),
-                                entry.desc.size());
-              entry.count = *reinterpret_cast<uint16_t *>(entry.desc.data() +
-                                                          0x10);
-              entry.netId =
-                  *reinterpret_cast<int32_t *>(entry.desc.data() + 0x18);
-              entry.holder = *reinterpret_cast<uintptr_t *>(
-                  entry.desc.data() + kItemStackItem);
-              entry.name = gameecs::descriptorItemName(descPtr);
-              if (entry.name.empty()) {
-                void *lp = ClientBridge::instance().getLocalPlayer();
-                const void *local = lp ? offhandItem(lp) : nullptr;
-                if (local) {
-                  entry.name = itemIdentifier(const_cast<void *>(local));
-                }
-              }
-              entry.present = entry.count > 0 || entry.netId > 0;
+          };
+          if (container == 0 && count == 36) {
+            for (auto &entry : g_serverInv) entry = ServerStack{};
+            fillRange(0, 36);
+          } else if (container == 0 && count == 9) {
+            for (int i = 0; i < 9; ++i) g_serverInv[i] = ServerStack{};
+            fillRange(0, 9);
+          } else if (container == 0 && count == 27) {
+            for (int i = 9; i < 36; ++i) g_serverInv[i] = ServerStack{};
+            fillRange(9, 27);
+          } else if (container == 28) {
+            for (int i = 0; i < 9; ++i) g_serverInv[i] = ServerStack{};
+            fillRange(0, count);
+          } else if (container == 29) {
+            for (int i = 9; i < 36; ++i) g_serverInv[i] = ServerStack{};
+            fillRange(9, count);
+          } else if (container == 34 || container == 119) {
+            copyDesc(g_serverOffhand, begin, -1, true);
+            if (g_serverOffhand.present) {
               diagLog(kTag,
                       "desc offhand count=%d net=%d name=%s holder=%llx",
-                      entry.count, entry.netId, entry.name.c_str(),
-                      static_cast<unsigned long long>(entry.holder));
+                      g_serverOffhand.count, g_serverOffhand.netId,
+                      g_serverOffhand.name.c_str(),
+                      static_cast<unsigned long long>(g_serverOffhand.holder));
             }
+          } else {
+            diagLog(kTag, "desc cont=%u count=%zu unhandled", container,
+                    count);
           }
         }
       } else if (id == 0x32) {
         unsigned char buf[0xC0]{};
         aimbot::mem::read(reinterpret_cast<uintptr_t>(pkt), buf, sizeof(buf));
+        const uint32_t slotContainer =
+            *reinterpret_cast<uint32_t *>(buf + 0x30);
+        const uint32_t slotIndex =
+            *reinterpret_cast<uint32_t *>(buf + 0x34);
         diagLog(kTag,
-                "probe idx=%d id=0x%x b30=%02x %02x %02x %02x q30=%llx q38=%llx "
-                "q40=%llx qa0=%llx qa8=%llx",
-                idx, id, buf[0x30], buf[0x31], buf[0x32], buf[0x33],
-                static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0x30)),
+                "probe idx=%d id=0x32 cont=%u slot=%u q38=%llx q40=%llx "
+                "q48=%llx q50=%llx q58=%llx q60=%llx q68=%llx",
+                idx, slotContainer, slotIndex,
                 static_cast<unsigned long long>(
                     *reinterpret_cast<uint64_t *>(buf + 0x38)),
                 static_cast<unsigned long long>(
                     *reinterpret_cast<uint64_t *>(buf + 0x40)),
                 static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0xa0)),
+                    *reinterpret_cast<uint64_t *>(buf + 0x48)),
                 static_cast<unsigned long long>(
-                    *reinterpret_cast<uint64_t *>(buf + 0xa8)));
+                    *reinterpret_cast<uint64_t *>(buf + 0x50)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x58)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x60)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x68)));
       }
     }
   }
