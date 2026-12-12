@@ -2018,18 +2018,19 @@ void InventorySwap::update() {
   const void *hand = offhandItem(player);
 
   if (pending == Pending::On) {
-    // Right hand == the selected hotbar slot, so move the totem into that
-    // slot instead of the offhand. No slot switch and no offhand container.
-    void *mainHand = const_cast<void *>(gameecs::handItemStack(player, 0));
-    if (!mainHand) {
-      setError(-2);
-      return;
-    }
-    if (isTotem(mainHand) &&
-        (stackCount(mainHand) > 0 || hasServerStack(mainHand))) {
-      const int current = selectedHotbarSlot(player, inventory);
-      setEquipped(current >= 0 ? current
-                               : g_originalSlot.load(std::memory_order_relaxed));
+    // Auto Talisman target is the offhand (left hand), like the userscript.
+    void *offhandTotem = const_cast<void *>(hand);
+    if (isTotem(offhandTotem) &&
+        (stackCount(offhandTotem) > 0 || hasServerStack(offhandTotem))) {
+      if (g_originalSlot.load(std::memory_order_relaxed) < 0) {
+        const int empty = findEmptySlot(inventory, -1);
+        if (empty >= 0) {
+          g_originalSlot.store(empty, std::memory_order_relaxed);
+        }
+      }
+      g_lastResult.store(1, std::memory_order_relaxed);
+      g_status.store(2, std::memory_order_relaxed);
+      g_armed.store(true, std::memory_order_relaxed);
       return;
     }
     int source = -1;
@@ -2052,15 +2053,9 @@ void InventorySwap::update() {
       setError(-1);
       return;
     }
-    const int dest = selectedHotbarSlot(player, inventory);
-    diagLog(kTag, "scan: selected totem slot=%d main-hand slot=%d", source,
-            dest);
-    if (source == dest) {
-      setEquipped(source);
-      return;
-    }
-    if (!beginPendingSwap(player, inventory, source, Pending::On, dest)) {
-      diagLog(kTag, "begin swap on failed slot=%d dest=%d", source, dest);
+    diagLog(kTag, "scan: selected totem slot=%d dest=offhand", source);
+    if (!beginPendingSwap(player, inventory, source, Pending::On, -2)) {
+      diagLog(kTag, "begin swap on failed slot=%d dest=offhand", source);
       setError(-2);
     }
     return;
