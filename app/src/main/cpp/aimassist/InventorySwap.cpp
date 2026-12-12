@@ -1725,7 +1725,40 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
         aimbot::mem::read(vtable + 2 * sizeof(uintptr_t), getId) &&
         aimbot::mem::isGameAddress(reinterpret_cast<void *>(getId))) {
       const int id = reinterpret_cast<GetPacketIdFn>(getId)(pkt);
-      if (id == 0x31 || id == 0x32) {
+      if (id == 0x31) {
+        unsigned char buf[0xD0]{};
+        aimbot::mem::read(reinterpret_cast<uintptr_t>(pkt), buf, sizeof(buf));
+        diagLog(kTag,
+                "probe31 q88=%llx q90=%llx q98=%llx qa0=%llx qa8=%llx qb0=%llx "
+                "qb8=%llx b30=%u",
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x88)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x90)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x98)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0xa0)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0xa8)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0xb0)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0xb8)),
+                static_cast<unsigned>(buf[0x30]));
+        for (int off = 0x30; off < 0xC8; off += 8) {
+          const uintptr_t first = *reinterpret_cast<uintptr_t *>(buf + off);
+          const uintptr_t second =
+              *reinterpret_cast<uintptr_t *>(buf + off + 8);
+          if (first && second > first && (second - first) % 8 == 0 &&
+              second - first <= 0x2000) {
+            diagLog(kTag, "probe31 vec@+%x begin=%llx end=%llx bytes=%llu", off,
+                    static_cast<unsigned long long>(first),
+                    static_cast<unsigned long long>(second),
+                    static_cast<unsigned long long>(second - first));
+          }
+        }
+      } else if (id == 0x32) {
         unsigned char buf[0xC0]{};
         aimbot::mem::read(reinterpret_cast<uintptr_t>(pkt), buf, sizeof(buf));
         diagLog(kTag,
