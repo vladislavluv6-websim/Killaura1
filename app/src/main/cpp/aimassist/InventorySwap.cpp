@@ -592,6 +592,46 @@ bool serverStackIsTotem(const ServerStack &entry) {
          lower.find("бессмерт") != std::string::npos;
 }
 
+// True when the packet snapshot entry refers to the same ItemStack instance
+// as the live one (descriptor holder == Item or its counted wrapper).
+bool snapshotMatchesStack(const ServerStack &entry, void *stack) {
+  if (!entry.present || !stack || !entry.holder) return false;
+  uintptr_t counter = 0;
+  uintptr_t item = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(stack) + 0x08, counter) ||
+      !counter) {
+    return false;
+  }
+  if (aimbot::mem::read(counter, item) &&
+      (entry.holder == item || entry.holder == counter)) {
+    return true;
+  }
+  return entry.holder == counter;
+}
+
+void fillServerStack(ServerStack &entry, uintptr_t descPtr, int localIndex,
+                     bool offhandSlot) {
+  entry = ServerStack{};
+  aimbot::mem::read(descPtr, entry.desc.data(), entry.desc.size());
+  entry.count = *reinterpret_cast<uint16_t *>(entry.desc.data() + 0x10);
+  entry.netId = *reinterpret_cast<int32_t *>(entry.desc.data() + 0x18);
+  entry.holder =
+      *reinterpret_cast<uintptr_t *>(entry.desc.data() + kItemStackItem);
+  entry.name = gameecs::descriptorItemName(descPtr);
+  if (entry.name.empty()) {
+    void *lp = ClientBridge::instance().getLocalPlayer();
+    void *inv = lp ? playerInventory(lp) : nullptr;
+    void *local = nullptr;
+    if (offhandSlot) {
+      local = lp ? const_cast<void *>(offhandItem(lp)) : nullptr;
+    } else if (inv && localIndex >= 0) {
+      local = itemAt(inv, localIndex);
+    }
+    if (local) entry.name = itemIdentifier(local);
+  }
+  entry.present = entry.count > 0 || entry.netId > 0;
+}
+
 bool equippedTotemIsExpected(void *player) {
   return isTotem(const_cast<void *>(offhandItem(player)));
 }
@@ -1123,6 +1163,24 @@ void applyResponseEntry(const unsigned char *entry, int64_t now) {
 
   auto &task = g_pending;
   const int status = entry[0];
+  if (task.packetOnly) {
+    // The packet path mirrors the userscript: a successful ItemStackResponse
+    // is authoritative, regardless of whether the server echoed slot vectors.
+    const bool ok = status == 0;
+    const bool swap = task.secondCount > 0 || task.secondNet > 0;
+    task.response = ok ? 0 : 255;
+    if (ok) {
+      task.firstResult = SlotResult{true, swap ? task.secondCount : 0,
+                                    swap ? task.secondNet : 0};
+      task.secondResult =
+          SlotResult{true, task.firstCount, task.firstNet};
+    }
+    diagLog(kTag, "response packet-only req=%d status=%d accepted=%d first=%d/%d second=%d/%d",
+            request, status, ok ? 1 : 0, task.firstResult.count,
+            task.firstResult.netId, task.secondResult.count,
+            task.secondResult.netId);
+    return;
+  }
   SlotResult firstResult{};
   SlotResult secondResult{};
   bool valid = true;
@@ -1534,7 +1592,7 @@ void finishPendingLocked(const char *reason) {
   }
   void *first = nullptr;
   void *second = nullptr;
-  if (!task.packetOnly) {
+  if (task.inventory) {
     first = task.kind == Pending::On
                 ? itemAt(task.inventory, task.sourceSlot)
                 : const_cast<void *>(offhandItem(task.player));
@@ -1544,28 +1602,69 @@ void finishPendingLocked(const char *reason) {
                         : const_cast<void *>(offhandItem(task.player)))
                  : itemAt(task.inventory, task.sourceSlot);
   }
-  if (accepted && first && second) {
-    // The native request builder may already have applied its local
-    // prediction, so accept both the untouched and the predicted layout.
-    const bool alreadySwapped =
-        sameStackContent(first, task.secondBefore.data()) &&
-        sameStackContent(second, task.firstBefore.data());
-    const bool untouched =
-        sameStackContent(first, task.firstBefore.data()) &&
-        sameStackContent(second, task.secondBefore.data());
-    if (alreadySwapped) {
-      setServerStack(first, task.firstResult);
-      setServerStack(second, task.secondResult);
-    } else if (rawSwapStacks(first, second)) {
-      // Covers both the untouched case and a half-applied prediction. The
-      // server accepted the swap, so forcing the expected layout is the only
-      // way to keep the client from showing the item twice.
-      setServerStack(first, task.firstResult);
-      setServerStack(second, task.secondResult);
-    } else {
-      accepted = false;
+  if (!first && task.kind == Pending::Off) {
+    first = const_cast<void *>(offhandItem(task.player));
+  }
+  if (!second && task.kind == Pending::On) {
+    second = const_cast<void *>(offhandItem(task.player));
+  }
+  SlotResult firstRes = task.firstResult;
+  SlotResult secondRes = task.secondResult;
+  if (task.packetOnly &&
+      (!task.firstResult.present || !task.secondResult.present)) {
+    // No local slot results were parsed; synthesize what the accepted move
+    // must have done, so the next scan does not move the item twice.
+    const bool swap = task.secondCount > 0 || task.secondNet > 0;
+    firstRes = SlotResult{};
+    firstRes.present = true;
+    if (swap) {
+      firstRes.count = task.secondCount;
+      firstRes.netId = task.secondNet;
     }
-    (void)untouched;
+    secondRes = SlotResult{};
+    secondRes.present = true;
+    secondRes.count = task.firstCount;
+    secondRes.netId = task.firstNet;
+  }
+  if (accepted && first && second) {
+    if (!task.packetOnly) {
+      // The native request builder may already have applied its local
+      // prediction, so accept both the untouched and the predicted layout.
+      const bool alreadySwapped =
+          sameStackContent(first, task.secondBefore.data()) &&
+          sameStackContent(second, task.firstBefore.data());
+      if (alreadySwapped) {
+        setServerStack(first, firstRes);
+        setServerStack(second, secondRes);
+      } else if (rawSwapStacks(first, second)) {
+        // Covers both the untouched case and a half-applied prediction. The
+        // server accepted the swap, so forcing the expected layout is the only
+        // way to keep the client from showing the item twice.
+        setServerStack(first, firstRes);
+        setServerStack(second, secondRes);
+      } else {
+        accepted = false;
+      }
+    } else {
+      // Packet-only mode still has live stacks in most server worlds; reflect
+      // the accepted move so the client does not show a desync/dupe.
+      int32_t firstId = 0;
+      int32_t secondId = 0;
+      serverStackId(first, firstId);
+      serverStackId(second, secondId);
+      const bool already =
+          (firstRes.netId == 0 || firstId == firstRes.netId) &&
+          (secondRes.netId == 0 || secondId == secondRes.netId) &&
+          stackCount(first) == firstRes.count &&
+          stackCount(second) == secondRes.count;
+      if (already) {
+        setServerStack(first, firstRes);
+        setServerStack(second, secondRes);
+      } else if (rawSwapStacks(first, second)) {
+        setServerStack(first, firstRes);
+        setServerStack(second, secondRes);
+      }
+    }
   }
   if (!task.packetOnly && accepted && (!first || !second)) accepted = false;
   if (accepted) {
@@ -1584,24 +1683,6 @@ void finishPendingLocked(const char *reason) {
       entry.netId = result.netId;
       entry.present = result.present && (result.count > 0 || result.netId > 0);
     };
-    SlotResult firstRes = task.firstResult;
-    SlotResult secondRes = task.secondResult;
-    if (task.packetOnly &&
-        (!task.firstResult.present || !task.secondResult.present)) {
-      // No local slot results were parsed; synthesize what the accepted move
-      // must have done, so the next scan does not move the item twice.
-      const bool swap = task.secondCount > 0 || task.secondNet > 0;
-      firstRes = SlotResult{};
-      firstRes.present = true;
-      if (swap) {
-        firstRes.count = task.secondCount;
-        firstRes.netId = task.secondNet;
-      }
-      secondRes = SlotResult{};
-      secondRes.present = true;
-      secondRes.count = task.firstCount;
-      secondRes.netId = task.firstNet;
-    }
     const bool validSlot = task.sourceSlot >= 0 &&
                            task.sourceSlot < static_cast<int>(g_serverInv.size());
     if (task.kind == Pending::On) {
@@ -1812,12 +1893,33 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
       destSnap = &g_serverInv[inventorySlot];
     }
   }
-  if (sourceSnap && sourceSnap->present && sourceSnap->netId > 0) {
+  int32_t localFirstNet = 0;
+  int32_t localSecondNet = 0;
+  const bool localFirstHasNet =
+      first && serverStackId(first, localFirstNet) && localFirstNet > 0;
+  const bool localSecondHasNet =
+      second && serverStackId(second, localSecondNet) && localSecondNet > 0;
+  if (sourceSnap && sourceSnap->present && sourceSnap->netId > 0 &&
+      snapshotMatchesStack(*sourceSnap, first)) {
+    firstNet = sourceSnap->netId;
+  } else if (localFirstHasNet) {
+    firstNet = localFirstNet;
+  } else if (sourceSnap && sourceSnap->present && sourceSnap->netId > 0) {
     firstNet = sourceSnap->netId;
   }
-  if (destSnap && destSnap->present && destSnap->netId > 0) {
-    secondNet = destSnap->present ? destSnap->netId : 0;
+  if (destSnap && destSnap->present && destSnap->netId > 0 &&
+      (!second || snapshotMatchesStack(*destSnap, second))) {
+    secondNet = destSnap->netId;
+  } else if (localSecondHasNet) {
+    secondNet = localSecondNet;
   }
+  diagLog(kTag,
+          "begin net: first local=%d snapshot=%d chosen=%d second local=%d "
+          "snapshot=%d chosen=%d",
+          localFirstHasNet ? localFirstNet : 0,
+          sourceSnap && sourceSnap->present ? sourceSnap->netId : 0, firstNet,
+          localSecondHasNet ? localSecondNet : 0,
+          destSnap && destSnap->present ? destSnap->netId : 0, secondNet);
   // If the local stack is missing or not server-authoritative, drive the whole
   // request from the packet snapshot exactly like the userscript does. This is
   // the path server-authoritative worlds take.
@@ -2217,6 +2319,55 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
                     *reinterpret_cast<uint64_t *>(buf + 0x60)),
                 static_cast<unsigned long long>(
                     *reinterpret_cast<uint64_t *>(buf + 0x68)));
+        // InventorySlot carries an explicit container + slot; use it to keep
+        // non-hotbar slots (which the server may only update via 0x32) in the
+        // snapshot. Try both inline and pointed descriptor layouts.
+        const uintptr_t pktBase = reinterpret_cast<uintptr_t>(pkt);
+        uintptr_t descPtr = 0;
+        const uintptr_t candidates[4] = {
+            pktBase + 0x38, pktBase + 0x40,
+            *reinterpret_cast<uintptr_t *>(buf + 0x38),
+            *reinterpret_cast<uintptr_t *>(buf + 0x40)};
+        for (uintptr_t cand : candidates) {
+          if (cand < 0x1000) continue;
+          unsigned char probe[0x50]{};
+          if (!aimbot::mem::read(cand, probe, sizeof(probe))) continue;
+          const uintptr_t holder =
+              *reinterpret_cast<uintptr_t *>(probe + 0x08);
+          const uint16_t count =
+              *reinterpret_cast<uint16_t *>(probe + 0x10);
+          const int32_t net = *reinterpret_cast<int32_t *>(probe + 0x18);
+          if (holder >= 0x1000 && (count > 0 || net > 0)) {
+            descPtr = cand;
+            break;
+          }
+        }
+        if (descPtr) {
+          std::lock_guard<std::recursive_mutex> lock(g_mutex);
+          if (slotContainer == 34 || slotContainer == 119) {
+            fillServerStack(g_serverOffhand, descPtr, -1, true);
+            diagLog(kTag, "slot32 offhand count=%d net=%d name=%s",
+                    g_serverOffhand.count, g_serverOffhand.netId,
+                    g_serverOffhand.name.c_str());
+          } else {
+            int index = -1;
+            if (slotContainer == 28) {
+              index = static_cast<int>(slotIndex);
+            } else if (slotContainer == 29) {
+              index = 9 + static_cast<int>(slotIndex);
+            } else if (slotContainer == 0) {
+              index = static_cast<int>(slotIndex);
+            }
+            if (index >= 0 && index < static_cast<int>(g_serverInv.size())) {
+              ServerStack &entry = g_serverInv[index];
+              fillServerStack(entry, descPtr, index, false);
+              if (entry.present) {
+                diagLog(kTag, "slot32 inv slot=%d count=%d net=%d name=%s",
+                        index, entry.count, entry.netId, entry.name.c_str());
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -2371,16 +2522,8 @@ void InventorySwap::update() {
                        stackHasFragment(offhandStack, fragB));
 
     const auto findKey = [&](const std::string &key, int exclude) -> int {
-      for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
-        if (i == exclude) continue;
-        const ServerStack &entry = g_serverInv[i];
-        if (!entry.present || !serverStackIsTotem(entry)) continue;
-        if (serverStackHasFragment(entry, key)) {
-          diagLog(kTag, "scan server slot=%d net=%d name=%s key=%s", i,
-                  entry.netId, entry.name.c_str(), key.c_str());
-          return i;
-        }
-      }
+      // The live Inventory is authoritative for the client's own player and
+      // its slot indices match the request containers exactly.
       for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
         if (i == exclude) continue;
         void *candidate = itemAt(inventory, i);
@@ -2391,21 +2534,27 @@ void InventorySwap::update() {
           return i;
         }
       }
+      for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
+        if (i == exclude) continue;
+        const ServerStack &entry = g_serverInv[i];
+        if (!entry.present || !serverStackIsTotem(entry)) continue;
+        if (serverStackHasFragment(entry, key)) {
+          diagLog(kTag, "scan server slot=%d net=%d name=%s key=%s", i,
+                  entry.netId, entry.name.c_str(), key.c_str());
+          return i;
+        }
+      }
       return -1;
     };
     const auto findTotem = [&](int exclude) -> int {
-      for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
-        const ServerStack &entry = g_serverInv[i];
-        if (i == exclude || !serverStackIsTotem(entry)) continue;
-        return i;
-      }
       for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
         if (i == exclude) continue;
         void *candidate = itemAt(inventory, i);
-        if (!candidate) continue;
-        if (itemIdentifier(candidate).find("totem") != std::string::npos) {
-          return i;
-        }
+        if (candidate && isTotem(candidate)) return i;
+      }
+      for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
+        if (i == exclude) continue;
+        if (serverStackIsTotem(g_serverInv[i])) return i;
       }
       return -1;
     };
