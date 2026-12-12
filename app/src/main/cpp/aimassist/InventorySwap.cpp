@@ -1087,63 +1087,67 @@ bool submitPendingRequestLocked() {
     return false;
   }
 
-  // The hand-built packet crashed in the native serializer: the request
-  // data vtable used for the manual buffer belongs to a different class.
-  // Use the game's own request builder, which allocates correctly tagged
-  // data/actions and normalizes containers itself.
-  void *client = ClientBridge::instance().getClientInstance();
-  const uintptr_t builderVtable = g_session.base + kRequestBuilderVtable;
-  void *builder = findRequestBuilder(task.player, builderVtable);
-  if (!builder) builder = findRequestBuilder(client, builderVtable);
-  if (!builder) {
-    diagLog(kTag, "submit: request builder not found player=%p client=%p",
-            task.player, client);
+  // PacketSwapInventory (sourceblix) hand-built request, adapted to the
+  // Android ABI verified from the native ctors:
+  //  - data (0x108582d8): vptr, requestId+8, actions vec +0x10, -1 at +0x28
+  //  - swap action (0x10857084): vptr 0x13dafa98, discr. 0x0102 at +8,
+  //    src slot at +0x10 with net variant at +0x20, dst at +0x38/+0x48.
+  if (!g_session.sender) {
+    diagLog(kTag, "submit: packet sender unavailable");
     return false;
   }
-  void *action = nullptr;
-  reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
-      &action, &src, &dst);
-  if (!action) {
-    diagLog(kTag, "submit: action allocation failed");
+  auto *data = static_cast<unsigned char *>(std::malloc(0x48));
+  auto *action = static_cast<unsigned char *>(std::malloc(0x60));
+  if (!data || !action) {
+    std::free(data);
+    std::free(action);
+    diagLog(kTag, "submit: request allocation failed");
     return false;
   }
-  auto *initRequest =
-      reinterpret_cast<InitRequestFn>(g_session.base + kInitRequest);
-  initRequest(builder, 1);
-  uintptr_t data = 0;
-  int32_t requestId = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, data) ||
-      !aimbot::mem::isPlausiblePointer(data) ||
-      !aimbot::mem::read(data + 0x08, requestId) || requestId == 0) {
-    diagLog(kTag, "submit: init failed builder=%p data=%p", builder,
-            reinterpret_cast<void *>(data));
+  std::memset(data, 0, 0x48);
+  std::memset(action, 0, 0x60);
+  const uintptr_t dataVtable = g_session.base + kRequestDataVtable;
+  const uintptr_t actionVtable = g_session.base + 0x13dafa98;
+  std::memcpy(data, &dataVtable, sizeof(dataVtable));
+  *reinterpret_cast<int32_t *>(data + 0x08) = task.request;
+  *reinterpret_cast<int32_t *>(data + 0x28) = -1;
+  auto *actionsBegin = action;
+  auto *actionsEnd = action + 0x60;
+  std::memcpy(data + 0x10, &actionsBegin, sizeof(actionsBegin));
+  std::memcpy(data + 0x18, &actionsEnd, sizeof(actionsEnd));
+  std::memcpy(data + 0x20, &actionsEnd, sizeof(actionsEnd));
+  std::memcpy(action, &actionVtable, sizeof(actionVtable));
+  *reinterpret_cast<uint32_t *>(action + 0x08) = 0x0102;
+  std::memcpy(action + 0x10, &src, 13);
+  std::memcpy(action + 0x20, src.netId.bytes, sizeof(src.netId.bytes));
+  std::memcpy(action + 0x38, &dst, 13);
+  std::memcpy(action + 0x48, dst.netId.bytes, sizeof(dst.netId.bytes));
+
+  void *packet = createRawPacket(g_session.base, kItemStackRequestCtor,
+                                 kItemStackRequestSize);
+  if (!packet) {
+    diagLog(kTag, "submit: request packet allocation failed");
     return false;
   }
-  task.request = requestId;
-  reinterpret_cast<AddRequestActionFn>(g_session.base + kAddRequestAction)(
-      builder, &action);
-  if (action) {
-    diagLog(kTag, "submit: action rejected type=%u",
-            static_cast<unsigned>(static_cast<unsigned char *>(action)[0x58]));
+  auto *packetBytes = static_cast<unsigned char *>(packet);
+  std::memcpy(packetBytes + 0x30, &data, sizeof(data));
+  auto *payloadEnd = data + 0x48;
+  std::memcpy(packetBytes + 0x38, &payloadEnd, sizeof(payloadEnd));
+  std::memcpy(packetBytes + 0x40, &payloadEnd, sizeof(payloadEnd));
+  *reinterpret_cast<int32_t *>(packetBytes + 0x48) = 5;
+  const bool sent = sendToServer(g_session.sender, packet);
+  if (!sent) {
+    diagLog(kTag, "submit: send failed");
     return false;
   }
-  uint8_t gate = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
-  if (gate == 0) {
-    aimbot::mem::write(reinterpret_cast<uintptr_t>(builder) + 0x08,
-                       static_cast<uint8_t>(1));
-  }
-  reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
-  reinterpret_cast<RequestLifecycleFn>(g_session.base + kFlushRequests)(
-      builder);
   task.submitted = true;
   task.submittedAt = nowMs();
   diagLog(kTag,
-          "submit: req=%d builder=%p data=%p first=%u/%u id=%d second=%u/%u "
+          "submit: req=%d data=%p action=%p first=%u/%u id=%d second=%u/%u "
           "id=%d",
-          task.request, builder, reinterpret_cast<void *>(data),
-          firstContainer, task.firstRequestSlot, firstId, secondContainer,
-          task.secondRequestSlot, secondId);
+          task.request, static_cast<void *>(data),
+          static_cast<void *>(action), firstContainer, task.firstRequestSlot,
+          firstId, secondContainer, task.secondRequestSlot, secondId);
   return true;
 }
 
