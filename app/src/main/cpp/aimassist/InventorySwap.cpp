@@ -1236,7 +1236,8 @@ bool submitPendingRequestLocked() {
   uint8_t gate = 0;
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
   diagLog(kTag, "submit: builder gate byte=%u (no longer forced)", gate);
-  reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
+  // No TakeRequest: it removes the pending request, leaving Flush to send
+  // an empty action. Flush alone mirrors the game's own UI flow.
   {
     unsigned char dump[0x48]{};
     aimbot::mem::read(data, dump, sizeof(dump));
