@@ -297,13 +297,10 @@ void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
 // userscript sends a combined index but ProtoHax translates it to the same
 // two containers before serializing.
 void combinedSlotInfo(int slot, uint8_t &container, uint8_t &requestSlot) {
-  if (slot < 9) {
-    container = kContainerHotbar;
-    requestSlot = static_cast<uint8_t>(slot);
-  } else {
-    container = kContainerInventory;
-    requestSlot = static_cast<uint8_t>(slot - 9);
-  }
+  container = slot < 9 ? kContainerHotbar : kContainerInventory;
+  // The direct ItemStackRequest path (and the userscript) sends the combined
+  // player-inventory index, not the container-relative one.
+  requestSlot = static_cast<uint8_t>(slot);
 }
 
 // mem::read rejects addresses that are not 4-byte aligned, but the
@@ -1430,19 +1427,10 @@ bool submitPendingRequestLocked() {
     return false;
   }
   void *action = nullptr;
-  // Empty destination is a Place, not a Swap. The server rejects a swap onto
-  // an empty slot; ProtoHax's MITM controller uses PlaceAction(count, src, dst)
-  // for exactly this case.
-  if (secondId == 0) {
-    const uint32_t count = static_cast<uint32_t>(
-        task.firstCount > 0 ? task.firstCount : 1);
-    reinterpret_cast<MakePlaceActionFn>(g_session.base + kMakePlaceAction)(
-        &action, count, &src, &dst);
-    diagLog(kTag, "submit: place action count=%u", count);
-  } else {
-    reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
-        &action, &src, &dst);
-  }
+  // The userscript always sends a SwapAction, including when the offhand is
+  // empty (destination stack id 0). Match that wire format exactly.
+  reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
+      &action, &src, &dst);
   if (!action) {
     diagLog(kTag, "submit: action allocation failed");
     return false;
@@ -1852,13 +1840,14 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
       nowMs() < g_session.lateUntil) {
     return false;
   }
-  bool packetOnly = inventory == nullptr;
-  if (packetOnly) {
-    diagLog(kTag, "begin: packet-only (no local inventory)");
-  }
+  // Direct ItemStackRequest swap, exactly like the userscript. Do not open a
+  // hidden container window: it left the client's offhand/inventory screen
+  // stuck and made the server reject the request.
+  const bool packetOnly = true;
+  diagLog(kTag, "begin: direct wire path");
   void *first = nullptr;
   void *second = nullptr;
-  if (!packetOnly) {
+  if (inventory) {
     first = kind == Pending::On ? itemAt(inventory, inventorySlot)
                                 : const_cast<void *>(offhandItem(player));
     second = kind == Pending::On
@@ -1870,7 +1859,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   uint8_t secondTag = 0xFF;
   int32_t firstNet = 0;
   int32_t secondNet = 0;
-  if (!packetOnly && first && second) {
+  if (first && second) {
     aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetIdTag,
                       firstTag);
     aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetIdTag,
@@ -1920,18 +1909,8 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
           sourceSnap && sourceSnap->present ? sourceSnap->netId : 0, firstNet,
           localSecondHasNet ? localSecondNet : 0,
           destSnap && destSnap->present ? destSnap->netId : 0, secondNet);
-  // If the local stack is missing or not server-authoritative, drive the whole
-  // request from the packet snapshot exactly like the userscript does. This is
-  // the path server-authoritative worlds take.
-  if (!packetOnly && sourceSnap && sourceSnap->present &&
-      sourceSnap->netId > 0 &&
-      (!first || !second || !requestStackReady(first))) {
-    diagLog(kTag,
-            "begin: local stack not authoritative, using packet snapshot");
-    packetOnly = true;
-  }
-  if (packetOnly && (!sourceSnap || !sourceSnap->present || firstNet <= 0)) {
-    diagLog(kTag, "begin: packet-only source has no server stack id");
+  if (packetOnly && firstNet <= 0) {
+    diagLog(kTag, "begin: direct source has no server stack id");
     return false;
   }
   diagLog(kTag,
@@ -2319,55 +2298,10 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
                     *reinterpret_cast<uint64_t *>(buf + 0x60)),
                 static_cast<unsigned long long>(
                     *reinterpret_cast<uint64_t *>(buf + 0x68)));
-        // InventorySlot carries an explicit container + slot; use it to keep
-        // non-hotbar slots (which the server may only update via 0x32) in the
-        // snapshot. Try both inline and pointed descriptor layouts.
-        const uintptr_t pktBase = reinterpret_cast<uintptr_t>(pkt);
-        uintptr_t descPtr = 0;
-        const uintptr_t candidates[4] = {
-            pktBase + 0x38, pktBase + 0x40,
-            *reinterpret_cast<uintptr_t *>(buf + 0x38),
-            *reinterpret_cast<uintptr_t *>(buf + 0x40)};
-        for (uintptr_t cand : candidates) {
-          if (cand < 0x1000) continue;
-          unsigned char probe[0x50]{};
-          if (!aimbot::mem::read(cand, probe, sizeof(probe))) continue;
-          const uintptr_t holder =
-              *reinterpret_cast<uintptr_t *>(probe + 0x08);
-          const uint16_t count =
-              *reinterpret_cast<uint16_t *>(probe + 0x10);
-          const int32_t net = *reinterpret_cast<int32_t *>(probe + 0x18);
-          if (holder >= 0x1000 && (count > 0 || net > 0)) {
-            descPtr = cand;
-            break;
-          }
-        }
-        if (descPtr) {
-          std::lock_guard<std::recursive_mutex> lock(g_mutex);
-          if (slotContainer == 34 || slotContainer == 119) {
-            fillServerStack(g_serverOffhand, descPtr, -1, true);
-            diagLog(kTag, "slot32 offhand count=%d net=%d name=%s",
-                    g_serverOffhand.count, g_serverOffhand.netId,
-                    g_serverOffhand.name.c_str());
-          } else {
-            int index = -1;
-            if (slotContainer == 28) {
-              index = static_cast<int>(slotIndex);
-            } else if (slotContainer == 29) {
-              index = 9 + static_cast<int>(slotIndex);
-            } else if (slotContainer == 0) {
-              index = static_cast<int>(slotIndex);
-            }
-            if (index >= 0 && index < static_cast<int>(g_serverInv.size())) {
-              ServerStack &entry = g_serverInv[index];
-              fillServerStack(entry, descPtr, index, false);
-              if (entry.present) {
-                diagLog(kTag, "slot32 inv slot=%d count=%d net=%d name=%s",
-                        index, entry.count, entry.netId, entry.name.c_str());
-              }
-            }
-          }
-        }
+        // The 0x32 payload layout is not verified yet: parsing it as a
+        // descriptor wrote garbage counts into g_serverInv and broke slot
+        // restore. Keep the probe above and do not mutate the snapshot until
+        // the real ItemStack offset is known.
       }
     }
   }
