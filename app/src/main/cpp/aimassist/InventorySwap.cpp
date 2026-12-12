@@ -1160,24 +1160,6 @@ void applyResponseEntry(const unsigned char *entry, int64_t now) {
 
   auto &task = g_pending;
   const int status = entry[0];
-  if (task.packetOnly) {
-    // The packet path mirrors the userscript: a successful ItemStackResponse
-    // is authoritative, regardless of whether the server echoed slot vectors.
-    const bool ok = status == 0;
-    const bool swap = task.secondCount > 0 || task.secondNet > 0;
-    task.response = ok ? 0 : 255;
-    if (ok) {
-      task.firstResult = SlotResult{true, swap ? task.secondCount : 0,
-                                    swap ? task.secondNet : 0};
-      task.secondResult =
-          SlotResult{true, task.firstCount, task.firstNet};
-    }
-    diagLog(kTag, "response packet-only req=%d status=%d accepted=%d first=%d/%d second=%d/%d",
-            request, status, ok ? 1 : 0, task.firstResult.count,
-            task.firstResult.netId, task.secondResult.count,
-            task.secondResult.netId);
-    return;
-  }
   SlotResult firstResult{};
   SlotResult secondResult{};
   bool valid = true;
@@ -1253,26 +1235,26 @@ void applyResponseEntry(const unsigned char *entry, int64_t now) {
     }
   }
   if (status == 0) {
-    // A successful Place/Swap response may omit the slot vector entirely; the
-    // server then only broadcasts InventorySlot packets. The operation itself
-    // is still authoritative, so synthesize the expected end state instead of
-    // turning a real success into status 255.
+    // A successful response may omit the slot vector entirely; the server
+    // then only broadcasts InventorySlot packets. Keep parsed stack ids when
+    // present (they are the server's new ids), otherwise synthesize the end
+    // state so a real success is not turned into status 255.
     const bool swap = task.secondCount > 0 || task.secondNet > 0;
     if (!firstResult.present) {
-      if (swap) {
-        firstResult = SlotResult{true, task.secondCount, task.secondNet};
-      } else {
-        firstResult = SlotResult{true, 0, 0};
-      }
+      firstResult = swap
+                        ? SlotResult{true, task.secondCount, task.secondNet}
+                        : SlotResult{true, 0, 0};
     }
     if (!secondResult.present) {
-      if (swap) {
-        secondResult = SlotResult{true, task.firstCount, task.firstNet};
-      } else {
-        secondResult = SlotResult{true, task.firstCount, task.firstNet};
-      }
+      secondResult = SlotResult{true, task.firstCount, task.firstNet};
     }
     valid = true;
+    if (task.packetOnly) {
+      diagLog(kTag,
+              "response parsed req=%d first=%d/%d second=%d/%d",
+              task.request, firstResult.count, firstResult.netId,
+              secondResult.count, secondResult.netId);
+    }
   }
   if (task.response >= 0 &&
       (task.response != status || (status == 0 && valid &&
@@ -1893,7 +1875,8 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   const bool localSecondHasNet =
       second && serverStackId(second, localSecondNet) && localSecondNet > 0;
   if (sourceSnap && sourceSnap->present && sourceSnap->netId > 0 &&
-      snapshotMatchesStack(*sourceSnap, first)) {
+      (serverStackIsTotem(*sourceSnap) ||
+       snapshotMatchesStack(*sourceSnap, first))) {
     firstNet = sourceSnap->netId;
   } else if (localFirstHasNet) {
     firstNet = localFirstNet;
@@ -1901,10 +1884,13 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
     firstNet = sourceSnap->netId;
   }
   if (destSnap && destSnap->present && destSnap->netId > 0 &&
-      (!second || snapshotMatchesStack(*destSnap, second))) {
+      (kind == Pending::Off || !second ||
+       snapshotMatchesStack(*destSnap, second))) {
     secondNet = destSnap->netId;
   } else if (localSecondHasNet) {
     secondNet = localSecondNet;
+  } else if (destSnap && destSnap->present && destSnap->netId > 0) {
+    secondNet = destSnap->netId;
   }
   diagLog(kTag,
           "begin net: first local=%d snapshot=%d chosen=%d second local=%d "
