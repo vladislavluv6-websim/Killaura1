@@ -1663,6 +1663,43 @@ void noteNativeOutgoing(void *packet) {
     return;
   }
   const int id = reinterpret_cast<GetPacketIdFn>(getId)(packet);
+  if (id == 0x93) {
+    uintptr_t dataBegin = 0;
+    uintptr_t dataEnd = 0;
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, dataBegin);
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x38, dataEnd);
+    if (dataBegin && dataEnd > dataBegin) {
+      unsigned char data[0x48]{};
+      aimbot::mem::read(dataBegin, data, sizeof(data));
+      const uintptr_t ptrBegin = *reinterpret_cast<uintptr_t *>(data + 0x30);
+      const uintptr_t ptrEnd = *reinterpret_cast<uintptr_t *>(data + 0x38);
+      uintptr_t actionPtr = 0;
+      if (ptrBegin && ptrEnd > ptrBegin) {
+        aimbot::mem::read(ptrBegin, actionPtr);
+      }
+      unsigned char act[0x60]{};
+      if (actionPtr) {
+        aimbot::mem::read(actionPtr, act, sizeof(act));
+      }
+      diagLog(kTag,
+              "out93 id=%d ptrs=%llu actv=%llx f8=%08x sc=%u ss=%u sn=%d dc=%u "
+              "ds=%u dn=%d v10=%llx v30=%llx v38=%llx",
+              *reinterpret_cast<int32_t *>(data + 0x08),
+              static_cast<unsigned long long>((ptrEnd - ptrBegin) / 8),
+              static_cast<unsigned long long>(
+                  *reinterpret_cast<uint64_t *>(act)),
+              *reinterpret_cast<uint32_t *>(act + 8), act[0x10], act[0x1c],
+              *reinterpret_cast<int32_t *>(act + 0x20), act[0x38], act[0x44],
+              *reinterpret_cast<int32_t *>(act + 0x48),
+              static_cast<unsigned long long>(
+                  *reinterpret_cast<uint64_t *>(data + 0x10)),
+              static_cast<unsigned long long>(
+                  *reinterpret_cast<uint64_t *>(data + 0x30)),
+              static_cast<unsigned long long>(
+                  *reinterpret_cast<uint64_t *>(data + 0x38)));
+    }
+    return;
+  }
   uint8_t action = 0;
   if (id == 0x21) {
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, action);
