@@ -161,6 +161,7 @@ struct PendingSwap {
   bool cancelled = false;
   bool ownsScreen = false;
   bool openAcknowledged = false;
+  bool packetOnly = false;
   int response = -1;
   SlotResult firstResult{};
   SlotResult secondResult{};
@@ -396,6 +397,14 @@ int findEmptySlot(void *inventory, int excluded) {
     if (slot == excluded) continue;
     void *stack = itemAt(inventory, slot);
     if (stack && isEmptyStack(stack)) return slot;
+  }
+  return -1;
+}
+
+int findEmptyServerSlot(int excluded) {
+  for (int slot = 0; slot < static_cast<int>(g_serverInv.size()); ++slot) {
+    if (slot == excluded) continue;
+    if (!g_serverInv[slot].present) return slot;
   }
   return -1;
 }
@@ -1244,22 +1253,26 @@ bool suppressIncomingResponse(void *packet) {
 bool submitPendingRequestLocked() {
   if (!g_pending.active || g_pending.submitted) return false;
   auto &task = g_pending;
-  void *first = task.kind == Pending::On
-                    ? itemAt(task.inventory, task.sourceSlot)
-                    : const_cast<void *>(offhandItem(task.player));
-  void *second = task.kind == Pending::On
-                     ? (task.destSlot >= 0
-                            ? itemAt(task.inventory, task.destSlot)
-                            : const_cast<void *>(offhandItem(task.player)))
-                     : itemAt(task.inventory, task.sourceSlot);
-  if (!first || !second) {
-    diagLog(kTag, "submit: missing slot first=%p second=%p", first, second);
-    return false;
-  }
-  if (!sameStackContent(first, task.firstBefore.data()) ||
-      !sameStackContent(second, task.secondBefore.data())) {
-    diagLog(kTag, "submit: local stacks changed while opening");
-    return false;
+  void *first = nullptr;
+  void *second = nullptr;
+  if (!task.packetOnly) {
+    first = task.kind == Pending::On
+                ? itemAt(task.inventory, task.sourceSlot)
+                : const_cast<void *>(offhandItem(task.player));
+    second = task.kind == Pending::On
+                 ? (task.destSlot >= 0
+                        ? itemAt(task.inventory, task.destSlot)
+                        : const_cast<void *>(offhandItem(task.player)))
+                 : itemAt(task.inventory, task.sourceSlot);
+    if (!first || !second) {
+      diagLog(kTag, "submit: missing slot first=%p second=%p", first, second);
+      return false;
+    }
+    if (!sameStackContent(first, task.firstBefore.data()) ||
+        !sameStackContent(second, task.secondBefore.data())) {
+      diagLog(kTag, "submit: local stacks changed while opening");
+      return false;
+    }
   }
   if (!g_session.sender) {
     void *client = ClientBridge::instance().getClientInstance();
@@ -1270,31 +1283,41 @@ bool submitPendingRequestLocked() {
   }
   int32_t firstId = 0;
   int32_t secondId = 0;
-  serverStackId(first, firstId);
-  serverStackId(second, secondId);
-  // The server snapshot wins: the local +0x80 field is a client prediction and
-  // can still point at the item that occupied the slot before the last update.
-  if (task.firstNet > 0) firstId = task.firstNet;
-  if (task.secondNet > 0) secondId = task.secondNet;
-  if (task.secondCount == 0 && task.secondNet == 0) secondId = 0;
-  if ((!requestStackReady(first) && firstId <= 0) ||
-      (!requestStackReady(second) && secondId <= 0)) {
-    diagLog(kTag, "submit: stacks are not server-authoritative first=%d second=%d",
-            firstId, secondId);
-    return false;
+  if (task.packetOnly) {
+    firstId = task.firstNet;
+    secondId = task.secondNet;
+  } else {
+    serverStackId(first, firstId);
+    serverStackId(second, secondId);
+    // The server snapshot wins: the local +0x80 field is a client prediction
+    // and can still point at the item that occupied the slot before the last
+    // update.
+    if (task.firstNet > 0) firstId = task.firstNet;
+    if (task.secondNet > 0) secondId = task.secondNet;
+    if (task.secondCount == 0 && task.secondNet == 0) secondId = 0;
+    if ((!requestStackReady(first) && firstId <= 0) ||
+        (!requestStackReady(second) && secondId <= 0)) {
+      diagLog(kTag,
+              "submit: stacks are not server-authoritative first=%d second=%d",
+              firstId, secondId);
+      return false;
+    }
   }
   const uint8_t firstContainer = task.firstContainer;
   const uint8_t secondContainer = task.secondContainer;
   ItemStackRequestSlotInfo src{};
   ItemStackRequestSlotInfo dst{};
-  const bool srcFilled =
-      fillSlotInfo(src, firstContainer, task.firstRequestSlot, first);
-  const bool dstFilled =
-      fillSlotInfo(dst, secondContainer, task.secondRequestSlot, second);
-  if ((!srcFilled && firstId <= 0) || (!dstFilled && secondId <= 0)) {
-    diagLog(kTag, "submit: slot info read failed src=%d dst=%d", srcFilled,
-            dstFilled);
-    return false;
+  bool srcFilled = true;
+  bool dstFilled = true;
+  if (!task.packetOnly) {
+    srcFilled = fillSlotInfo(src, firstContainer, task.firstRequestSlot, first);
+    dstFilled =
+        fillSlotInfo(dst, secondContainer, task.secondRequestSlot, second);
+    if ((!srcFilled && firstId <= 0) || (!dstFilled && secondId <= 0)) {
+      diagLog(kTag, "submit: slot info read failed src=%d dst=%d", srcFilled,
+              dstFilled);
+      return false;
+    }
   }
   src.container = firstContainer;
   src.slot = task.firstRequestSlot;
@@ -1480,8 +1503,10 @@ void finishPendingLocked(const char *reason) {
           ? (nowMs() - task.submittedAt >= kResponseTimeoutMs &&
              task.response < 0)
           : false;
-  if (task.response == 0 && task.firstResult.present &&
-      task.secondResult.present) {
+  if (task.packetOnly) {
+    accepted = task.response == 0;
+  } else if (task.response == 0 && task.firstResult.present &&
+             task.secondResult.present) {
     if (task.firstCount == 0 && task.secondCount == 0) {
       accepted = true; // counts hidden by the server, trust the response
     } else {
@@ -1491,14 +1516,18 @@ void finishPendingLocked(const char *reason) {
                  task.secondResult.count == expectedSecond;
     }
   }
-  void *first = task.kind == Pending::On
-                    ? itemAt(task.inventory, task.sourceSlot)
-                    : const_cast<void *>(offhandItem(task.player));
-  void *second = task.kind == Pending::On
-                     ? (task.destSlot >= 0
-                            ? itemAt(task.inventory, task.destSlot)
-                            : const_cast<void *>(offhandItem(task.player)))
-                     : itemAt(task.inventory, task.sourceSlot);
+  void *first = nullptr;
+  void *second = nullptr;
+  if (!task.packetOnly) {
+    first = task.kind == Pending::On
+                ? itemAt(task.inventory, task.sourceSlot)
+                : const_cast<void *>(offhandItem(task.player));
+    second = task.kind == Pending::On
+                 ? (task.destSlot >= 0
+                        ? itemAt(task.inventory, task.destSlot)
+                        : const_cast<void *>(offhandItem(task.player)))
+                 : itemAt(task.inventory, task.sourceSlot);
+  }
   if (accepted && first && second) {
     // The native request builder may already have applied its local
     // prediction, so accept both the untouched and the predicted layout.
@@ -1522,7 +1551,7 @@ void finishPendingLocked(const char *reason) {
     }
     (void)untouched;
   }
-  if (accepted && (!first || !second)) accepted = false;
+  if (!task.packetOnly && accepted && (!first || !second)) accepted = false;
   if (accepted) {
     diagLog(kTag,
             "finish local first c=%d second c=%d (expected %d/%d net %d/%d)",
@@ -1539,23 +1568,41 @@ void finishPendingLocked(const char *reason) {
       entry.netId = result.netId;
       entry.present = result.present && (result.count > 0 || result.netId > 0);
     };
+    SlotResult firstRes = task.firstResult;
+    SlotResult secondRes = task.secondResult;
+    if (task.packetOnly &&
+        (!task.firstResult.present || !task.secondResult.present)) {
+      // No local slot results were parsed; synthesize what the accepted move
+      // must have done, so the next scan does not move the item twice.
+      const bool swap = task.secondCount > 0 || task.secondNet > 0;
+      firstRes = SlotResult{};
+      firstRes.present = true;
+      if (swap) {
+        firstRes.count = task.secondCount;
+        firstRes.netId = task.secondNet;
+      }
+      secondRes = SlotResult{};
+      secondRes.present = true;
+      secondRes.count = task.firstCount;
+      secondRes.netId = task.firstNet;
+    }
     const bool validSlot = task.sourceSlot >= 0 &&
                            task.sourceSlot < static_cast<int>(g_serverInv.size());
     if (task.kind == Pending::On) {
       const ServerStack moved = validSlot ? g_serverInv[task.sourceSlot]
                                           : ServerStack{};
       const ServerStack oldOff = g_serverOffhand;
-      applySnapshot(g_serverOffhand, task.secondResult, moved);
+      applySnapshot(g_serverOffhand, secondRes, moved);
       if (validSlot) {
-        applySnapshot(g_serverInv[task.sourceSlot], task.firstResult, oldOff);
+        applySnapshot(g_serverInv[task.sourceSlot], firstRes, oldOff);
       }
     } else {
       const ServerStack moved = g_serverOffhand;
       const ServerStack oldDst = validSlot ? g_serverInv[task.sourceSlot]
                                            : ServerStack{};
-      applySnapshot(g_serverOffhand, task.firstResult, oldDst);
+      applySnapshot(g_serverOffhand, firstRes, oldDst);
       if (validSlot) {
-        applySnapshot(g_serverInv[task.sourceSlot], task.secondResult, moved);
+        applySnapshot(g_serverInv[task.sourceSlot], secondRes, moved);
       }
     }
   }
@@ -1616,12 +1663,15 @@ void advanceHiddenSession() {
   }
   auto &task = g_pending;
   if (task.player != ClientBridge::instance().getLocalPlayer() ||
-      !task.inventory) {
+      (!task.inventory && !task.packetOnly)) {
     diagLog(kTag, "pending world/player changed");
     cancelPendingLocked();
     task.response = 255;
   }
   if (!task.submitted && task.response < 0) {
+    if (task.packetOnly) {
+      if (!submitPendingRequestLocked()) task.response = 255;
+    } else {
     if (!task.openAcknowledged && now - task.started < kOpenAckTimeoutMs) {
       return;
     }
@@ -1683,6 +1733,7 @@ void advanceHiddenSession() {
         task.response = 255;
       }
     }
+    }
     if (task.response < 0) return;
   }
   if (task.response < 0) {
@@ -1704,32 +1755,34 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
       nowMs() < g_session.lateUntil) {
     return false;
   }
-  if (!inventory) {
-    diagLog(kTag, "begin: inventory unavailable");
-    return false;
+  bool packetOnly = inventory == nullptr;
+  if (packetOnly) {
+    diagLog(kTag, "begin: packet-only (no local inventory)");
   }
-  void *first = kind == Pending::On ? itemAt(inventory, inventorySlot)
-                                    : const_cast<void *>(offhandItem(player));
-  void *second = kind == Pending::On
-                     ? (destSlot >= 0 ? itemAt(inventory, destSlot)
-                                      : const_cast<void *>(offhandItem(player)))
-                     : itemAt(inventory, inventorySlot);
-  if (!first || !second) {
-    diagLog(kTag, "begin: missing stack first=%p second=%p", first, second);
-    return false;
+  void *first = nullptr;
+  void *second = nullptr;
+  if (!packetOnly) {
+    first = kind == Pending::On ? itemAt(inventory, inventorySlot)
+                                : const_cast<void *>(offhandItem(player));
+    second = kind == Pending::On
+                 ? (destSlot >= 0 ? itemAt(inventory, destSlot)
+                                  : const_cast<void *>(offhandItem(player)))
+                 : itemAt(inventory, inventorySlot);
   }
   uint8_t firstTag = 0xFF;
   uint8_t secondTag = 0xFF;
   int32_t firstNet = 0;
   int32_t secondNet = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetIdTag,
-                    firstTag);
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetIdTag,
-                    secondTag);
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetId,
-                    firstNet);
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetId,
-                    secondNet);
+  if (!packetOnly && first && second) {
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetIdTag,
+                      firstTag);
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetIdTag,
+                      secondTag);
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetId,
+                      firstNet);
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetId,
+                      secondNet);
+  }
   const ServerStack *sourceSnap = nullptr;
   const ServerStack *destSnap = nullptr;
   if (kind == Pending::On && inventorySlot >= 0 &&
@@ -1747,7 +1800,21 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
     firstNet = sourceSnap->netId;
   }
   if (destSnap && destSnap->present && destSnap->netId > 0) {
-    secondNet = destSnap->netId;
+    secondNet = destSnap->present ? destSnap->netId : 0;
+  }
+  // If the local stack is missing or not server-authoritative, drive the whole
+  // request from the packet snapshot exactly like the userscript does. This is
+  // the path server-authoritative worlds take.
+  if (!packetOnly && sourceSnap && sourceSnap->present &&
+      sourceSnap->netId > 0 &&
+      (!first || !second || !requestStackReady(first))) {
+    diagLog(kTag,
+            "begin: local stack not authoritative, using packet snapshot");
+    packetOnly = true;
+  }
+  if (packetOnly && (!sourceSnap || !sourceSnap->present || firstNet <= 0)) {
+    diagLog(kTag, "begin: packet-only source has no server stack id");
+    return false;
   }
   diagLog(kTag,
           "begin: kind=%d slot=%d first=%p c=%d tag=%u net=%d second=%p c=%d "
@@ -1799,7 +1866,8 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   task.inventory = inventory;
   task.sourceSlot = inventorySlot;
   task.destSlot = destSlot;
-  task.ownsScreen = true;
+  task.ownsScreen = !packetOnly;
+  task.packetOnly = packetOnly;
   task.request = g_nextRequest;
   g_nextRequest -= 2;
   if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
@@ -1828,8 +1896,9 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   }
   task.firstNet = firstNet;
   task.secondNet = secondNet;
-  if (!snapshotStack(first, task.firstBefore) ||
-      !snapshotStack(second, task.secondBefore)) {
+  if (!packetOnly &&
+      (!snapshotStack(first, task.firstBefore) ||
+       !snapshotStack(second, task.secondBefore))) {
     diagLog(kTag, "begin: snapshot failed first=%p second=%p", first, second);
     return false;
   }
@@ -1847,12 +1916,12 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   g_session.player = player;
   g_session.sender = sender;
   g_session.base = base;
-  g_session.open = true;
+  g_session.open = !packetOnly;
   g_session.acknowledged = false;
   g_session.closeAckPending = false;
   g_session.lateUntil = 0;
   g_session.touched = task.started;
-  if (sender) {
+  if (!packetOnly && sender) {
     if (!openHiddenInventory(player, base, sender)) {
       diagLog(kTag, "begin: hidden open send failed");
       g_session = InventorySession{};
@@ -2232,9 +2301,9 @@ void InventorySwap::update() {
   }
   void *inventory = playerInventory(player);
   if (!inventory) {
-    diagLog(kTag, "container unavailable player=%p (will retry)", player);
-    g_action.store(static_cast<int>(pending), std::memory_order_release);
-    return;
+    // Server-authoritative worlds can hide the local Inventory object; the
+    // userscript still moves items from the packet snapshot alone.
+    diagLog(kTag, "no local inventory, packet-only mode player=%p", player);
   }
   const void *hand = offhandItem(player);
 
@@ -2275,7 +2344,11 @@ void InventorySwap::update() {
       for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
         const ServerStack &entry = g_serverInv[i];
         if (i == exclude || !entry.present) continue;
-        if (entry.name.find("totem") != std::string::npos) return i;
+        if (entry.name.find("totem") != std::string::npos ||
+            serverStackHasFragment(entry, "totem_of_undying") ||
+            serverStackHasFragment(entry, "totem")) {
+          return i;
+        }
       }
       for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
         if (i == exclude) continue;
@@ -2338,22 +2411,26 @@ void InventorySwap::update() {
     return;
   }
 
-  if (!hand) {
-    setError(-2);
-    return;
-  }
-
   int original = g_originalSlot.load(std::memory_order_relaxed);
   void *handTotem = const_cast<void *>(hand);
-  if (!(isTotem(handTotem) &&
-        (stackCount(handTotem) > 0 || hasServerStack(handTotem)))) {
+  const bool offhandHasTarget =
+      (handTotem && isTotem(handTotem) &&
+       (stackCount(handTotem) > 0 || hasServerStack(handTotem))) ||
+      serverStackHasFragment(g_serverOffhand, std::string(kFragmentA)) ||
+      serverStackHasFragment(g_serverOffhand, std::string(kFragmentB)) ||
+      (g_serverOffhand.present &&
+       g_serverOffhand.name.find("totem") != std::string::npos);
+  if (!offhandHasTarget) {
     g_originalSlot.store(-1, std::memory_order_relaxed);
     g_lastResult.store(2, std::memory_order_relaxed);
     g_status.store(0, std::memory_order_relaxed);
     g_armed.store(false, std::memory_order_relaxed);
     return;
   }
-  if (original < 0) original = findEmptySlot(inventory, -1);
+  if (original < 0) {
+    original = inventory ? findEmptySlot(inventory, -1)
+                         : findEmptyServerSlot(-1);
+  }
   if (original < 0) {
     setError(-2);
     return;
