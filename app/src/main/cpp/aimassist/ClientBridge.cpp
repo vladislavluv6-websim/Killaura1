@@ -1571,6 +1571,9 @@ bool ClientBridge::initialize() {
     // Хук обработчика атак: надёжно достаёт настоящий GameMode (attackListDetour).
     const MapsInfo maps = readMaps();
     if (maps.libStart != 0) {
+      InventorySwap::instance().installPacketHooks(maps.libStart);
+    }
+    if (maps.libStart != 0) {
       const uintptr_t attackList =
           maps.libStart + offsets::kAttackListProcessorFileOffset;
       g_lockWeakPtr.store(maps.libStart + offsets::kLockWeakPtrFileOffset,
