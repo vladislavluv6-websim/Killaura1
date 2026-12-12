@@ -408,6 +408,14 @@ int selectedMainSlot(void *player, void *inventory) {
   return -1;
 }
 
+int selectedHotbarSlot(void *player, void *inventory) {
+  const int slot = selectedMainSlot(player, inventory);
+  if (slot >= 0 && slot <= 8) return slot;
+  // Main hand is empty or its stack is not in the inventory yet: any empty
+  // hotbar slot is equivalent, so fall back to the first one.
+  return 0;
+}
+
 bool equipOffhand(void *player, const void *item) {
   const uintptr_t fn = virtualFunction(player, kSetOffhandSlotVtableIndex);
   if (!fn || !item) return false;
@@ -1967,20 +1975,20 @@ void InventorySwap::update() {
     return;
   }
   const void *hand = offhandItem(player);
-  if (!hand) {
-    setError(-2);
-    return;
-  }
 
   if (pending == Pending::On) {
-    void *handTotem = const_cast<void *>(hand);
-    if (isTotem(handTotem) &&
-        (stackCount(handTotem) > 0 || hasServerStack(handTotem))) {
-      if (g_originalSlot.load(std::memory_order_relaxed) < 0) {
-        const int empty = findEmptySlot(inventory, -1);
-        if (empty >= 0) g_originalSlot.store(empty, std::memory_order_relaxed);
-      }
-      setEquipped(g_originalSlot.load(std::memory_order_relaxed));
+    // Right hand == the selected hotbar slot, so move the totem into that
+    // slot instead of the offhand. No slot switch and no offhand container.
+    void *mainHand = const_cast<void *>(gameecs::handItemStack(player, 0));
+    if (!mainHand) {
+      setError(-2);
+      return;
+    }
+    if (isTotem(mainHand) &&
+        (stackCount(mainHand) > 0 || hasServerStack(mainHand))) {
+      const int current = selectedHotbarSlot(player, inventory);
+      setEquipped(current >= 0 ? current
+                               : g_originalSlot.load(std::memory_order_relaxed));
       return;
     }
     int source = -1;
@@ -2003,11 +2011,22 @@ void InventorySwap::update() {
       setError(-1);
       return;
     }
-    diagLog(kTag, "scan: selected totem slot=%d", source);
-    if (!beginPendingSwap(player, inventory, source, Pending::On, -2)) {
-      diagLog(kTag, "begin swap on failed slot=%d", source);
+    const int dest = selectedHotbarSlot(player, inventory);
+    diagLog(kTag, "scan: selected totem slot=%d main-hand slot=%d", source,
+            dest);
+    if (source == dest) {
+      setEquipped(source);
+      return;
+    }
+    if (!beginPendingSwap(player, inventory, source, Pending::On, dest)) {
+      diagLog(kTag, "begin swap on failed slot=%d dest=%d", source, dest);
       setError(-2);
     }
+    return;
+  }
+
+  if (!hand) {
+    setError(-2);
     return;
   }
 
