@@ -1208,6 +1208,31 @@ bool submitPendingRequestLocked() {
             static_cast<unsigned>(static_cast<unsigned char *>(action)[0x58]));
     return false;
   }
+  {
+    unsigned char dump[0x48]{};
+    aimbot::mem::read(data, dump, sizeof(dump));
+    uintptr_t vec30Begin = *reinterpret_cast<uintptr_t *>(dump + 0x30);
+    uintptr_t firstPtr = 0;
+    if (vec30Begin) {
+      aimbot::mem::read(vec30Begin, firstPtr);
+    }
+    diagLog(kTag,
+            "dump afterAdd data=%p v10=%llx v18=%llx v20=%llx v30=%llx v38=%llx "
+            "v40=%llx firstPtr=%llx",
+            reinterpret_cast<void *>(data),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x10)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x18)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x20)),
+            static_cast<unsigned long long>(vec30Begin),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x38)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x40)),
+            static_cast<unsigned long long>(firstPtr));
+  }
   uint8_t gate = 0;
   aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
   if (gate == 0) {
@@ -1215,6 +1240,30 @@ bool submitPendingRequestLocked() {
                        static_cast<uint8_t>(1));
   }
   reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
+  {
+    unsigned char dump[0x48]{};
+    aimbot::mem::read(data, dump, sizeof(dump));
+    diagLog(kTag,
+            "dump afterTake v10=%llx v18=%llx v20=%llx v30=%llx v38=%llx "
+            "v40=%llx builder60=%llx",
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x10)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x18)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x20)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x30)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x38)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x40)),
+            static_cast<unsigned long long>([&] {
+              uintptr_t v = 0;
+              aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, v);
+              return v;
+            }()));
+  }
   reinterpret_cast<RequestLifecycleFn>(g_session.base + kFlushRequests)(
       builder);
   task.submitted = true;
