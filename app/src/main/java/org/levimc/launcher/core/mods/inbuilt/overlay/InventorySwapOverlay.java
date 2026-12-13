@@ -156,15 +156,18 @@ public class InventorySwapOverlay extends BaseOverlayButton {
                 return;
             }
             int result = InventorySwapMod.getResult();
-            if (status != 1 && result == 2) {
+            boolean restored = status != 1 && result == 2;
+            if (restored) {
                 toast(R.string.auto_swap_restored);
             } else {
+                // Keep the button active so the next press retries taking the
+                // totem off instead of trying to equip another one.
                 toast(R.string.auto_swap_container_unavailable);
             }
             restoring = false;
             wantActive = false;
-            isActive = false;
-            updateButtonState(false);
+            isActive = !restored;
+            updateButtonState(isActive);
         }, 150L);
     }
 

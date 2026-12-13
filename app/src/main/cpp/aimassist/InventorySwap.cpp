@@ -1874,23 +1874,18 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
       first && serverStackId(first, localFirstNet) && localFirstNet > 0;
   const bool localSecondHasNet =
       second && serverStackId(second, localSecondNet) && localSecondNet > 0;
-  if (sourceSnap && sourceSnap->present && sourceSnap->netId > 0 &&
-      (serverStackIsTotem(*sourceSnap) ||
-       snapshotMatchesStack(*sourceSnap, first))) {
+  // The packet snapshot carries the server's current stack ids; local
+  // ItemStack net ids go stale after every accepted swap. Always prefer the
+  // snapshot, exactly like the userscript's wire.slots/offhand.
+  if (sourceSnap && sourceSnap->present && sourceSnap->netId > 0) {
     firstNet = sourceSnap->netId;
   } else if (localFirstHasNet) {
     firstNet = localFirstNet;
-  } else if (sourceSnap && sourceSnap->present && sourceSnap->netId > 0) {
-    firstNet = sourceSnap->netId;
   }
-  if (destSnap && destSnap->present && destSnap->netId > 0 &&
-      (kind == Pending::Off || !second ||
-       snapshotMatchesStack(*destSnap, second))) {
+  if (destSnap && destSnap->present && destSnap->netId > 0) {
     secondNet = destSnap->netId;
   } else if (localSecondHasNet) {
     secondNet = localSecondNet;
-  } else if (destSnap && destSnap->present && destSnap->netId > 0) {
-    secondNet = destSnap->netId;
   }
   diagLog(kTag,
           "begin net: first local=%d snapshot=%d chosen=%d second local=%d "
@@ -2122,6 +2117,13 @@ void noteNativeOutgoing(void *packet) {
   if (id == 0x21) {
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, action);
     if (action != kPlayerActionOpenInventory) return;
+    {
+      std::lock_guard<std::recursive_mutex> lock(g_mutex);
+      if (g_pending.active && g_session.open) {
+        diagLog(kTag, "ignoring open during owned swap");
+        return;
+      }
+    }
     int64_t target = 0;
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x38, target);
     unsigned char raw[0x48]{};
