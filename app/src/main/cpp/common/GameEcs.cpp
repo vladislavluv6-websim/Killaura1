@@ -40,6 +40,7 @@ constexpr entt::id_type kHashOnGround = 0xC29078A0;
 constexpr entt::id_type kHashEquipment = 0xB06141A9;
 constexpr entt::id_type kHashActorData = 0xC67426F3;
 constexpr entt::id_type kHashAttributes = 0xB6B29444;
+constexpr entt::id_type kHashRuntimeId = 0xFC0DBBB5;
 
 constexpr uint8_t kMoveFlagSneakDown = 0;
 constexpr uint8_t kMoveFlagJumpDown = 7;
@@ -200,6 +201,12 @@ bool registryForActor(void *actor, void **registry, uint32_t *entity) {
 bool hasOnGround(void *actor) {
   // OnGround is an empty tag component: presence is the value.
   return componentPresent(actor, kHashOnGround);
+}
+
+bool runtimeId(void *actor, int64_t &out) {
+  void *component = componentFor(actor, kHashRuntimeId);
+  if (!component) return false;
+  return readValue(reinterpret_cast<uintptr_t>(component), out);
 }
 
 bool hasMoveInputComponent(void *actor) {
@@ -553,6 +560,25 @@ std::string stackItemName(uintptr_t stack) {
   std::string name;
   if (!readStackItemName(stack, name)) return {};
   return name;
+}
+
+std::string descriptorItemName(uintptr_t descriptor) {
+  if (descriptor < 0x1000) return {};
+  uintptr_t holder = 0;
+  if (!readValue(descriptor + 0x8, holder) || holder < 0x1000) return {};
+  std::string out;
+  // The descriptor's +0x08 can be the Item itself, the counted wrapper whose
+  // first qword is the Item, or an ItemStackBase that stores the Item a bit
+  // further in. Try each plausible layout before giving up.
+  if (readItemName(holder, out)) return out;
+  for (uintptr_t offset : {0x0, 0x8, 0x10, 0x18}) {
+    uintptr_t item = 0;
+    if (readValue(holder + offset, item) && item >= 0x1000 &&
+        readItemName(item, out)) {
+      return out;
+    }
+  }
+  return {};
 }
 
 void *handItemContainer(void *actor) {

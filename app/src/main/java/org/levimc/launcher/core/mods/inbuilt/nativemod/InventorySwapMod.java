@@ -26,6 +26,12 @@ public final class InventorySwapMod {
         });
     }
 
+    public static void setItems(String itemA, String itemB) {
+        if (!initialized) return;
+        loadLibrary();
+        nativeSetItems(itemA == null ? "" : itemA, itemB == null ? "" : itemB);
+    }
+
     public static boolean setEnabled(boolean value) {
         if (value && !initialized) return false;
         if (!initialized) return !value;
@@ -46,6 +52,7 @@ public final class InventorySwapMod {
         if (initialized) nativeReset();
     }
 
+    private static native void nativeSetItems(String itemA, String itemB);
     private static native void nativeSetEnabled(boolean enabled);
     private static native int nativeGetStatus();
     private static native int nativeGetResult();

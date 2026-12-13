@@ -126,6 +126,8 @@ public final class InbuiltModuleProvider {
     private static final String CFG_SWING_AMPLITUDE = "swing_amplitude";
     private static final String CFG_FRIEND_NAMES = "friend_names";
     private static final String CFG_FRIEND_EDIT = "friend_edit";
+    private static final String CFG_INVENTORY_SWAP_ITEM_A = "inventory_swap_item_a";
+    private static final String CFG_INVENTORY_SWAP_ITEM_B = "inventory_swap_item_b";
     private static final String CFG_TARGET_ESP_STYLE = "target_esp_style";
     private static final String CFG_TARGET_ESP_COLOR = "target_esp_color";
     private static final String CFG_TARGET_ESP_HOLD = "target_esp_hold_ms";
@@ -1072,6 +1074,16 @@ public final class InbuiltModuleProvider {
                     "5", "0", "100",
                     String.valueOf(manager.getGyroDeadzone())));
         }
+        if (ModIds.INVENTORY_SWAP.equals(modId)) {
+            configs.add(config(CFG_INVENTORY_SWAP_ITEM_A,
+                    context.getString(R.string.mod_config_inventory_swap_item_a),
+                    UnifiedMod.ConfigType.TEXT, "", "", "",
+                    manager.getInventorySwapItemA()));
+            configs.add(config(CFG_INVENTORY_SWAP_ITEM_B,
+                    context.getString(R.string.mod_config_inventory_swap_item_b),
+                    UnifiedMod.ConfigType.TEXT, "", "", "",
+                    manager.getInventorySwapItemB()));
+        }
         if (ModIds.FRIEND.equals(modId)) {
             configs.add(config(CFG_FRIEND_NAMES,
                     context.getString(R.string.mod_config_friend_names),
@@ -1140,6 +1152,12 @@ public final class InbuiltModuleProvider {
             case CFG_FRIEND_NAMES:
                 manager.setFriendNames(value);
                 applyFriendNames(manager);
+                break;
+            case CFG_INVENTORY_SWAP_ITEM_A:
+                manager.setInventorySwapItemA(value);
+                break;
+            case CFG_INVENTORY_SWAP_ITEM_B:
+                manager.setInventorySwapItemB(value);
                 break;
             case CFG_FRIEND_EDIT:
                 FriendEditor.show(activity, manager, mod, CFG_FRIEND_NAMES);

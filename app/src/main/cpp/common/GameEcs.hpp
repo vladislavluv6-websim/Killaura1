@@ -17,6 +17,8 @@ constexpr uintptr_t kEntityContextEntity = 0x10;
 bool registryForActor(void *actor, void **registry, uint32_t *entity);
 
 bool hasOnGround(void *actor);
+// ActorRuntimeID from RuntimeIDComponent. Needed by hidden inventory open.
+bool runtimeId(void *actor, int64_t &out);
 // Metadata presence: real players always carry movement, attributes and
 // equipment components; server-side NPC/bot placeholders often do not.
 bool hasMoveInputComponent(void *actor);
@@ -40,6 +42,8 @@ float readHealth(void *actor);
 std::string offhandItemName(void *actor);
 // Безопасный способ чтения идентификатора из ItemStack, тот же что у ESP.
 std::string stackItemName(uintptr_t stack);
+// Идентификатор из сетевого ItemStack-дескриптора InventoryContent (0x50).
+std::string descriptorItemName(uintptr_t descriptor);
 // Основной контейнер руки/инвентаря из ActorEquipmentComponent::hand.
 void *handItemContainer(void *actor);
 // ItemStack* из hand-контейнера (0 — основная рука, 1 — offhand).
