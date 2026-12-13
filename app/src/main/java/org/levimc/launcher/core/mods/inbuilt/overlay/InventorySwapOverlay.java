@@ -22,6 +22,7 @@ public class InventorySwapOverlay extends BaseOverlayButton {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean initialized;
     private boolean busy;
+    private int queuedPresses;
     private int resultAttempts;
 
     public InventorySwapOverlay(Activity activity) {
@@ -51,7 +52,12 @@ public class InventorySwapOverlay extends BaseOverlayButton {
 
     @Override
     protected void onButtonClick() {
-        if (busy) return;
+        if (busy) {
+            // Do not throw clicks away while the server round-trip completes.
+            // Queue a few presses so rapid tapping really performs every swap.
+            if (queuedPresses < 8) queuedPresses++;
+            return;
+        }
         InbuiltModManager manager = InbuiltModManager.getInstance(activity);
         String itemA = manager.getInventorySwapItemA().trim();
         String itemB = manager.getInventorySwapItemB().trim();
@@ -64,6 +70,7 @@ public class InventorySwapOverlay extends BaseOverlayButton {
             return;
         }
         busy = true;
+        queuedPresses = 0;
         resultAttempts = 0;
         updateButtonState(true);
 
@@ -87,7 +94,17 @@ public class InventorySwapOverlay extends BaseOverlayButton {
     private void beginSwap(String itemA, String itemB) {
         InventorySwapMod.setItems(itemA, itemB);
         InventorySwapMod.setEnabled(true);
+        resultAttempts = 0;
         pollSwap();
+    }
+
+    private boolean startNextQueued() {
+        if (queuedPresses <= 0) return false;
+        queuedPresses--;
+        InbuiltModManager manager = InbuiltModManager.getInstance(activity);
+        beginSwap(manager.getInventorySwapItemA().trim(),
+                manager.getInventorySwapItemB().trim());
+        return true;
     }
 
     private void pollSwap() {
@@ -95,12 +112,14 @@ public class InventorySwapOverlay extends BaseOverlayButton {
             if (!busy || activity.isFinishing() || activity.isDestroyed()) return;
             int status = InventorySwapMod.getStatus();
             if (status == 2) {
+                if (startNextQueued()) return;
                 busy = false;
                 updateButtonState(false);
                 toast(R.string.auto_swap_swapped);
                 return;
             }
             if (status != 1) {
+                queuedPresses = 0;
                 busy = false;
                 updateButtonState(false);
                 int result = InventorySwapMod.getResult();
@@ -114,6 +133,7 @@ public class InventorySwapOverlay extends BaseOverlayButton {
             if (++resultAttempts < 500) {
                 pollSwap();
             } else {
+                queuedPresses = 0;
                 busy = false;
                 updateButtonState(false);
                 toast(R.string.auto_swap_container_unavailable);
