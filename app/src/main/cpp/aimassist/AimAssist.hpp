@@ -414,6 +414,10 @@ private:
   bool kaWallBeforeHit(void *player, const Vec3 &eye, float yaw, float pitch,
                        const Aabb &box, float expand) const;
   Vec3 kaPatternPoint(void *actor, const Settings &settings, int64_t now);
+  // Fresh hit point sampled inside the target box for the current swing.
+  // Kept only for a short window so each attack uses a new location and the
+  // distribution does not settle into a reusable pattern.
+  Vec3 kaGenerateHitPoint(void *actor, const Aabb &box, bool perHit);
   void kaReset();
   void applySmoothRotationInternal(float targetYaw, float targetPitch,
                                    float dt, const Settings &settings);
@@ -545,6 +549,15 @@ private:
   // ---- Killaura20 v45.4.0 script state ----
   KaPending m_kaPending;
   KaPattern m_kaPattern;
+  std::deque<Vec3> m_kaRecentHitPoints;
+  Vec3 m_kaFreshHit{};
+  void *m_kaFreshHitActor = nullptr;
+  bool m_kaFreshHitValid = false;
+  int64_t m_kaFreshHitAt = 0;
+  bool m_kaHitOffsetValid = false;
+  int m_kaDecoyPending = 0;
+  int64_t m_kaNextDecoyAt = 0;
+  int64_t m_kaNextWanderReinit = 0;
   void *m_kaLockedTarget = nullptr;
   float m_kaLastSentYaw = 0.0f;
   float m_kaLastSentPitch = 0.0f;
@@ -572,6 +585,7 @@ private:
   int64_t m_kaNextAtkAt = 0;
   int64_t m_kaLastCritAt = 0;
   int64_t m_kaNextCritAt = 0;
+  int64_t m_kaCritFireAt = 0;
   int m_kaJumpPulseTicks = 0;
   bool m_kaJumpReleasePending = false;
   int64_t m_kaJumpCooldownUntil = 0;

@@ -1501,6 +1501,7 @@ void AimAssist::kaReset() {
   m_kaTickSprintRestorePending = false;
   m_kaNextAtkAt = 0;
   m_kaNextCritAt = 0;
+  m_kaCritFireAt = 0;
   m_kaLastCritAt = 0;
   m_kaJumpPulseTicks = 0;
   m_kaJumpReleasePending = false;
@@ -1548,6 +1549,15 @@ void AimAssist::kaReset() {
   m_kaFieldJitterScale = randomFloat(0.60f, 1.80f);
   m_kaHoldChance = randomFloat(0.30f, 0.60f);
   m_kaPattern = {};
+  m_kaRecentHitPoints.clear();
+  m_kaFreshHit = {};
+  m_kaFreshHitActor = nullptr;
+  m_kaFreshHitValid = false;
+  m_kaFreshHitAt = 0;
+  m_kaHitOffsetValid = false;
+  m_kaDecoyPending = 0;
+  m_kaNextDecoyAt = 0;
+  m_kaNextWanderReinit = 0;
   m_kaArmed = false;
   m_kaOffLead = -1;
   m_kaCritDoneInAir = false;
@@ -1754,6 +1764,73 @@ bool AimAssist::kaCritWillLand(float room) const {
     vy = (vy - 0.08f) * 0.98f;
   }
   return drop >= room;
+}
+
+Vec3 AimAssist::kaGenerateHitPoint(void *actor, const Aabb &box,
+                                   bool perHit) {
+  (void)actor;
+  const float w = std::max(0.20f, box.max.x - box.min.x);
+  const float h = std::max(0.40f, box.max.y - box.min.y);
+  const float d = std::max(0.20f, box.max.z - box.min.z);
+
+  Vec3 best{};
+  float bestScore = -1.0f;
+  bool haveBest = false;
+
+  // Stratified height bands + edge-biased horizontal placement. Sampling a
+  // plain uniform box makes the same handful of spots repeat; bands force
+  // shins/waist/chest/neck/head to all appear over time, and the history
+  // check rejects a point close to any of the previous swings.
+  for (int attempt = 0; attempt < 18; ++attempt) {
+    float ny = 0.5f;
+    switch (randomInt(0, 5)) {
+      case 0: ny = randomFloat(0.04f, 0.22f); break; // feet / shins
+      case 1: ny = randomFloat(0.20f, 0.38f); break; // legs
+      case 2: ny = randomFloat(0.34f, 0.52f); break; // waist
+      case 3: ny = randomFloat(0.50f, 0.68f); break; // chest
+      case 4: ny = randomFloat(0.66f, 0.80f); break; // upper chest
+      default: ny = randomFloat(0.78f, 0.93f); break; // neck / head
+    }
+
+    const bool edgeYaw = randomFloat(0.0f, 1.0f) < 0.30f;
+    const bool edgeDepth = randomFloat(0.0f, 1.0f) < 0.30f;
+    const float ax = edgeYaw ? randomFloat(0.34f, 0.47f)
+                             : randomFloat(0.05f, 0.36f);
+    const float az = edgeDepth ? randomFloat(0.34f, 0.47f)
+                               : randomFloat(0.05f, 0.36f);
+    const float nx = 0.5f + (randomFloat(0.0f, 1.0f) < 0.5f ? -ax : ax);
+    const float nz = 0.5f + (randomFloat(0.0f, 1.0f) < 0.5f ? -az : az);
+
+    float minDist = 4.0f;
+    for (const Vec3 &prev : m_kaRecentHitPoints) {
+      const float dx = (nx - prev.x) * 1.35f;
+      const float dy = (ny - prev.y) * 1.00f;
+      const float dz = (nz - prev.z) * 1.35f;
+      minDist = std::min(minDist,
+                         std::sqrt(dx * dx + dy * dy + dz * dz));
+    }
+
+    // A little random score keeps equally-far candidates from always picking
+    // the same band, so even the rejection order does not form a pattern.
+    const float score = minDist + randomFloat(0.0f, 0.055f);
+    if (!haveBest || score > bestScore) {
+      bestScore = score;
+      best = Vec3{box.min.x + nx * w, box.min.y + ny * h,
+                  box.min.z + nz * d};
+      haveBest = true;
+    }
+    if (minDist >= 0.24f) break;
+  }
+
+  if (perHit) {
+    const Vec3 norm{(best.x - box.min.x) / w, (best.y - box.min.y) / h,
+                    (best.z - box.min.z) / d};
+    m_kaRecentHitPoints.push_back(norm);
+    while (m_kaRecentHitPoints.size() > 12) {
+      m_kaRecentHitPoints.pop_front();
+    }
+  }
+  return best;
 }
 
 Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
@@ -2097,6 +2174,29 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     return;
   }
 
+  // Re-seed the slow wander/orbit every few seconds. A fixed phase for a
+  // whole session is a stable rotation fingerprint even if the instantaneous
+  // numbers look random.
+  if (m_kaNextWanderReinit == 0 || now >= m_kaNextWanderReinit) {
+    m_kaWanderAmpYaw = randomFloat(0.45f, 3.20f);
+    m_kaWanderAmpPitch = randomFloat(0.30f, 2.20f);
+    m_kaWanderFreqYaw = randomFloat(0.22f, 1.25f);
+    m_kaWanderFreqPitch = randomFloat(0.18f, 1.05f);
+    m_kaWanderPhaseYaw = randomFloat(0.0f, 6.2831853f);
+    m_kaWanderPhaseYaw2 = randomFloat(0.0f, 6.2831853f);
+    m_kaWanderPhasePitch = randomFloat(0.0f, 6.2831853f);
+    m_kaOrbitPhaseX = randomFloat(0.0f, 6.2831853f);
+    m_kaOrbitPhaseY = randomFloat(0.0f, 6.2831853f);
+    m_kaOrbitPhaseZ = randomFloat(0.0f, 6.2831853f);
+    m_kaOrbitFreqX = randomFloat(0.20f, 1.05f);
+    m_kaOrbitFreqY = randomFloat(0.15f, 0.85f);
+    m_kaOrbitFreqZ = randomFloat(0.18f, 0.95f);
+    m_kaOrbitRadius = randomFloat(0.012f, 0.070f);
+    m_kaTurnDegPerSec = randomFloat(1050.0f, 2400.0f);
+    m_kaFieldJitterScale = randomFloat(0.50f, 2.00f);
+    m_kaNextWanderReinit = now + randomInt(4200, 11000);
+  }
+
   const Vec3 aimPoint = kaPatternPoint(best, settings, now);
   const Vec3 centerPoint{(bestBox.min.x + bestBox.max.x) * 0.5f,
                          (bestBox.min.y + bestBox.max.y) * 0.5f,
@@ -2123,6 +2223,9 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   if (m_kaPending.actor != best) {
     m_kaMissRolled = false;
     m_kaMissThisAttempt = false;
+    m_kaFreshHitValid = false;
+    m_kaFreshHitActor = nullptr;
+    m_kaHitOffsetValid = false;
   }
   m_kaPending.actor = best;
   m_kaPending.aimPoint = aimPoint;
@@ -2183,9 +2286,50 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const int64_t now = nowMs();
   m_kaLastPacketMs = now;
 
-  // Killaura20: the aim point is frozen on the tick, only the angles are
-  // re-derived here. No clamping/prediction, exactly like the script.
-  const Vec3 aimPoint = m_kaPending.aimPoint;
+  const bool human = settings.killauraAttackHumanize;
+
+  // Work out whether this packet could attack at all. Decoy misses and the
+  // fresh per-hit point are only allowed on ticks that are already outside
+  // the crit/attack window, so they can never consume a real crit.
+  const bool landedEarly = gameecs::hasOnGround(player);
+  const float distEarly = kaReach(eye, box);
+  const bool critReadyEarly = kaCritReady(settings);
+  bool critWindowEarly = true;
+  bool timingBlockedEarly = false;
+  if (settings.onlyCrit) {
+    critWindowEarly =
+        critReadyEarly && !landedEarly && !m_kaCritDoneInAir;
+    if (critWindowEarly) {
+      const float roomEarly = m_kaGroundValid ? kaFallRoom(player) : 99.0f;
+      const bool earlyFall = !m_kaGroundValid || roomEarly >= 0.40f;
+      timingBlockedEarly =
+          !earlyFall &&
+          (now < m_kaNextCritAt ||
+           (m_kaGroundValid && roomEarly < 0.30f));
+    }
+  } else {
+    timingBlockedEarly = now < m_kaNextAtkAt;
+  }
+  const bool attackForbidden =
+      !critWindowEarly || timingBlockedEarly ||
+      distEarly > settings.killauraDistance;
+  const bool hitWindow = !attackForbidden;
+
+  // Build the aim point for this swing right now instead of replaying a
+  // pre-baked pattern. The point is replaced every 260 ms while the attack
+  // window is open and rejected against the last 12 locations, so two
+  // consecutive hits (and every hit after) land in a different place.
+  Vec3 aimPoint = m_kaPending.aimPoint;
+  if (human && hitWindow) {
+    if (!m_kaFreshHitValid || m_kaFreshHitActor != target ||
+        now - m_kaFreshHitAt > 260) {
+      m_kaFreshHit = kaGenerateHitPoint(target, box, true);
+      m_kaFreshHitActor = target;
+      m_kaFreshHitValid = true;
+      m_kaFreshHitAt = now;
+    }
+    aimPoint = m_kaFreshHit;
+  }
   const Angles aimNow = calculateAnglesToPoint(aimPoint);
   const Angles centerNow = calculateAnglesToPoint(m_kaPending.centerPoint);
   ViewAngles current{};
@@ -2195,26 +2339,36 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     noise *= randomFloat(0.6f, 1.5f);
     if (randomFloat(0.0f, 1.0f) < 0.03f) noise += randomFloat(0.8f, 1.8f);
   }
-  const bool human = settings.killauraAttackHumanize;
   const float biasYaw = human ? m_kaBiasYaw : 0.0f;
   const float biasPitch = human ? m_kaBiasPitch : 0.0f;
 
-  // Per-hit aim offset: each hit lands 4-7 degrees off the exact point in a
-  // random direction, refreshed every 110-300 ms / after every attack.
+  // Per-hit aim offset: every attack gets a new off-centre direction and
+  // magnitude. Tracking packets use a much smaller slow-drifting offset so
+  // the camera never looks like it is locked to a formula.
   if (human) {
-    if (now >= m_kaAimOffsetUntil) {
-      const float mag = randomFloat(4.0f, 7.0f);
-      const float dir = randomFloat(0.0f, 6.2831853f);
-      // Favour the tall axis: a 4-7 degree total shift stays inside the
-      // hitbox at range, unlike a purely horizontal offset.
-      m_kaAimOffsetYaw = std::cos(dir) * mag * 0.55f;
-      m_kaAimOffsetPitch = std::sin(dir) * mag * 0.85f;
-      m_kaAimOffsetUntil =
-          now + static_cast<int64_t>(randomFloat(110.0f, 300.0f));
+    if (hitWindow) {
+      if (!m_kaHitOffsetValid) {
+        const float mag = randomFloat(3.2f, 8.0f);
+        const float dir = randomFloat(0.0f, 6.2831853f);
+        m_kaAimOffsetYaw = std::cos(dir) * mag * 0.55f;
+        m_kaAimOffsetPitch = std::sin(dir) * mag * 0.85f;
+        m_kaHitOffsetValid = true;
+      }
+    } else {
+      m_kaHitOffsetValid = false;
+      if (now >= m_kaAimOffsetUntil) {
+        const float mag = randomFloat(1.2f, 3.6f);
+        const float dir = randomFloat(0.0f, 6.2831853f);
+        m_kaAimOffsetYaw = std::cos(dir) * mag * 0.55f;
+        m_kaAimOffsetPitch = std::sin(dir) * mag * 0.85f;
+        m_kaAimOffsetUntil =
+            now + static_cast<int64_t>(randomFloat(90.0f, 260.0f));
+      }
     }
   } else {
     m_kaAimOffsetYaw = 0.0f;
     m_kaAimOffsetPitch = 0.0f;
+    m_kaHitOffsetValid = false;
   }
   const float offsetYaw = human ? m_kaAimOffsetYaw : 0.0f;
   const float offsetPitch = human ? m_kaAimOffsetPitch : 0.0f;
@@ -2301,12 +2455,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       randomFloat(0.0f, 1.0f) < 0.22f) {
     stepYaw *= randomFloat(1.05f, 1.45f);
   }
-  // Near-still packets: the hand almost stops for one packet but still moves a
-  // little, so it is not a hard freeze. Never do this while re-acquiring.
-  if (human && !catchingUp && randomFloat(0.0f, 1.0f) < 0.08f) {
-    stepYaw *= randomFloat(0.02f, 0.20f);
-    stepPitch *= randomFloat(0.02f, 0.20f);
-  }
   m_kaPoseYaw = normalizeYaw(m_kaPoseYaw + stepYaw);
   m_kaPosePitch =
       clampf(m_kaPosePitch + stepPitch, -89.9f, 89.9f);
@@ -2356,6 +2504,31 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   }
 
   const float realYaw = rot[1];
+  const float trackYaw = targetYaw;
+  const float trackPitch = targetPitch;
+  const bool headWasInit = m_kaHeadInit;
+  const float headBeforeDecoy = m_kaPoseHeadYaw;
+
+  // Server-only decoy miss: on a tick that is already outside the attack
+  // window, point the outgoing packet 5-12 degrees away and flag a missed
+  // swing. No attack is queued, so the player still gets every crit; the
+  // server simply sees an extra whiff in the swing/hit statistics.
+  bool decoyActive = false;
+  if (human && m_kaDecoyPending > 0 && now >= m_kaNextDecoyAt &&
+      attackForbidden) {
+    const float yawSign = randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
+    const float pitchSign = randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
+    targetYaw = normalizeYaw(
+        targetYaw + yawSign * randomFloat(5.5f, 11.5f));
+    targetPitch = clampf(
+        targetPitch + pitchSign * randomFloat(2.5f, 8.0f), -89.9f, 89.9f);
+    --m_kaDecoyPending;
+    m_kaNextDecoyAt = m_kaDecoyPending > 0
+                          ? now + randomInt(90, 520)
+                          : 0;
+    decoyActive = true;
+    aimbot::diagLog(kTag, "ka decoy miss pending=%d", m_kaDecoyPending);
+  }
 
   // Rewrite all rotation fields, but do not make body and head identical and
   // do not emit byte-for-byte the same interaction angle every packet: vanilla
@@ -2447,8 +2620,19 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     }
   }
 
-  m_kaLastSentYaw = targetYaw;
-  m_kaLastSentPitch = targetPitch;
+  if (decoyActive) {
+    auto *bits = reinterpret_cast<uint64_t *>(
+        static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
+    bits[39 >> 6] |= 1ULL << (39 & 63); // MISSED_SWING
+    if (headWasInit) {
+      m_kaPoseHeadYaw = headBeforeDecoy;
+    } else {
+      m_kaPoseHeadYaw = trackYaw;
+    }
+  }
+
+  m_kaLastSentYaw = decoyActive ? trackYaw : targetYaw;
+  m_kaLastSentPitch = decoyActive ? trackPitch : targetPitch;
   m_kaLastSentYawInit = true;
 
   const float distNow = kaReach(eye, box);
@@ -2457,6 +2641,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   const bool landed = gameecs::hasOnGround(player);
   if (landed) {
     m_kaCritDoneInAir = false;
+    m_kaCritFireAt = 0;
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
     m_kaMissRolled = false;
@@ -2475,6 +2660,13 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     // until the randomised interval expires near the ground.
     if (!kaCritReady(settings) || landed || m_kaCritDoneInAir) return true;
     const float room = m_kaGroundValid ? kaFallRoom(player) : 99.0f;
+    // Vary where in the fall the hit lands. A fixed "attack on the first
+    // falling tick" is a strong jump/crit correlation; when there is enough
+    // room, wait 0-55 ms and still land well before the ground.
+    if (m_kaCritFireAt == 0) {
+      m_kaCritFireAt = now + randomInt(0, 55);
+    }
+    if (room >= 0.60f && now < m_kaCritFireAt) return true;
     const bool earlyFall = !m_kaGroundValid || room >= 0.40f;
     if (!earlyFall) {
       if (now < m_kaNextCritAt) return true;
@@ -2482,58 +2674,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     }
   } else {
     if (now < m_kaNextAtkAt) return true;
-  }
-
-  // Micro misses: occasionally send a swing that does not attack the actor.
-  // This breaks a 100% hit/swing ratio without pausing rotation or skipping
-  // the crit itself; the next attempt is a normal guaranteed hit.
-  bool attackPending = false;
-  {
-    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
-    attackPending = m_kaAttackRequest.actor != nullptr;
-  }
-  if (settings.onlyCrit && settings.killauraAttackHumanize &&
-      !attackPending) {
-    const float chance = clampf(
-        settings.killauraMissChance + m_kaMissChance, 0.0f, 30.0f);
-    if (!m_kaMissRolled) {
-      m_kaMissRolled = true;
-      const bool force = m_kaHitsSinceMiss >= m_kaMissForceAfter;
-      m_kaMissThisAttempt =
-          force || randomFloat(0.0f, 100.0f) < chance;
-    }
-    if (m_kaMissThisAttempt) {
-      // Send the miss slightly off-target, then let the normal continuous
-      // pose recover on the next packets. No hit transaction is queued.
-      const float missYawOff =
-          (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
-          randomFloat(2.5f, 6.5f);
-      const float missPitchOff =
-          (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
-          randomFloat(1.0f, 3.5f);
-      const float missYaw = normalizeYaw(targetYaw + missYawOff);
-      const float missPitch =
-          clampf(targetPitch + missPitchOff, -89.9f, 89.9f);
-      rot[0] = missPitch;
-      rot[1] = missYaw;
-      m_kaPoseYaw = missYaw;
-      m_kaPosePitch = missPitch;
-      auto *bits = reinterpret_cast<uint64_t *>(
-          static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
-      bits[39 >> 6] |= 1ULL << (39 & 63); // MISSED_SWING
-      m_kaMissRolled = false;
-      m_kaMissThisAttempt = false;
-      m_kaHitsSinceMiss = 0;
-      m_kaCritDoneInAir = true;
-      m_kaHoldScheduled = false;
-      m_kaAttackHoldUntil = 0;
-      m_kaNextCritAt = now + 420 +
-                       static_cast<int64_t>(randomFloat(0.0f, 300.0f));
-      aimbot::diagLog(kTag, "ka miss dist=%.2f chance=%.1f",
-                      static_cast<double>(distNow),
-                      static_cast<double>(chance));
-      return true;
-    }
   }
 
   // Never hit through blocks, regardless of the UI toggle.
@@ -2551,19 +2691,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
                        (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
   if (kaRayAabb(eye, targetYaw, targetPitch, box, expand) >= 1.0e8f) {
     return true;
-  }
-
-  // OnlyCrit guarantees one hit per jump. Randomisation stays in timing,
-  // rotation and aim jitter, not in deliberately dropping the hit.
-  if (!settings.onlyCrit) {
-    float missChance = settings.killauraMissChance;
-    if (settings.killauraAttackHumanize) {
-      missChance += randomFloat(1.5f, 7.0f);
-    }
-    if (randomFloat(0.0f, 100.0f) < clampf(missChance, 0.0f, 30.0f)) {
-      m_kaNextAtkAt = now + 575.0f + randomFloat(-30.0f, 30.0f);
-      return true;
-    }
   }
 
   // Never call GameMode::attack from the packet/network thread: the target
@@ -2605,6 +2732,37 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaHoldScheduled = false;
     m_kaAttackHoldUntil = 0;
     m_kaAimOffsetUntil = 0;
+    m_kaFreshHitValid = false;
+    m_kaFreshHitActor = nullptr;
+
+    // The real hit is already queued. Sometimes add a server-visible whiff
+    // on a later non-attack tick; this changes the swing/hit ratio without
+    // dropping any of the player's crits.
+    if (human) {
+      float chance = settings.killauraMissChance + m_kaMissChance;
+      if (!settings.onlyCrit) chance += randomFloat(1.5f, 7.0f);
+      chance = std::max(clampf(chance, 0.0f, 30.0f), 20.0f);
+      if (!m_kaMissRolled) {
+        m_kaMissRolled = true;
+        const bool force = m_kaHitsSinceMiss >= m_kaMissForceAfter;
+        m_kaMissThisAttempt =
+            force || randomFloat(0.0f, 100.0f) < chance;
+      }
+      if (m_kaMissThisAttempt) {
+        const int add = randomFloat(0.0f, 1.0f) < 0.20f ? 2 : 1;
+        m_kaDecoyPending = std::min(3, m_kaDecoyPending + add);
+        if (m_kaNextDecoyAt == 0) {
+          m_kaNextDecoyAt = now + randomInt(90, 420);
+        }
+        m_kaMissRolled = false;
+        m_kaMissThisAttempt = false;
+        m_kaHitsSinceMiss = 0;
+        m_kaFieldJitterScale = randomFloat(0.55f, 1.90f);
+      }
+      // Roll again on the next hit; otherwise one unlucky non-miss would
+      // suppress decoys until the next landing.
+      m_kaMissRolled = false;
+    }
   }
   return true;
 }
@@ -2756,6 +2914,19 @@ void AimAssist::processKillauraAttack() {
     m_kaMissRolled = false;
     m_kaMissThisAttempt = false;
     ++m_kaHitsSinceMiss;
+    // Re-roll the long-term timing windows after every hit. Keeping one
+    // base/jitter pair for a whole session is itself a distribution
+    // fingerprint (same mean CPS and same jump period for hours).
+    m_kaCritWindowBaseMs =
+        440 + static_cast<int64_t>(randomFloat(0.0f, 130.0f));
+    m_kaCritWindowJitterMs =
+        65 + static_cast<int64_t>(randomFloat(0.0f, 170.0f));
+    m_kaJumpCooldownBaseMs =
+        245 + static_cast<int64_t>(randomFloat(0.0f, 150.0f));
+    m_kaJumpCooldownJitterMs =
+        45 + static_cast<int64_t>(randomFloat(0.0f, 190.0f));
+    m_kaMissChance = randomFloat(1.0f, 5.0f);
+    m_kaMissForceAfter = 22 + randomInt(0, 38);
     m_kaNextCritAt =
         now + m_kaCritWindowBaseMs +
         static_cast<int64_t>(randomFloat(
