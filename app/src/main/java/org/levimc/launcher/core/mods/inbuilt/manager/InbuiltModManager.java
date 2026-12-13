@@ -251,6 +251,8 @@ public class InbuiltModManager {
     private static final String KEY_ONYX_DEFAULTS_REVISION = "onyx_defaults_revision";
     private static final String KEY_SPEED_HOP_HEIGHT_REVISION = "speed_hop_height_revision";
     private static final String KEY_FRIEND_NAMES = "friend_names";
+    private static final String KEY_INVENTORY_SWAP_ITEM_A = "inventory_swap_item_a";
+    private static final String KEY_INVENTORY_SWAP_ITEM_B = "inventory_swap_item_b";
 
     private static volatile InbuiltModManager instance;
     private final SharedPreferences prefs;
@@ -1034,6 +1036,22 @@ public class InbuiltModManager {
 
     public void setFriendNames(String names) {
         prefs.edit().putString(KEY_FRIEND_NAMES, names == null ? "" : names).apply();
+    }
+
+    public String getInventorySwapItemA() {
+        return prefs.getString(KEY_INVENTORY_SWAP_ITEM_A, "");
+    }
+
+    public void setInventorySwapItemA(String name) {
+        prefs.edit().putString(KEY_INVENTORY_SWAP_ITEM_A, name == null ? "" : name).apply();
+    }
+
+    public String getInventorySwapItemB() {
+        return prefs.getString(KEY_INVENTORY_SWAP_ITEM_B, "");
+    }
+
+    public void setInventorySwapItemB(String name) {
+        prefs.edit().putString(KEY_INVENTORY_SWAP_ITEM_B, name == null ? "" : name).apply();
     }
 
     public boolean isFriendModuleEnabled() {

@@ -199,14 +199,12 @@ struct ServerStack {
   std::string name;
 };
 
-constexpr const char kFragmentA[] =
-    "\xD1\x8F\xD1\x80\xD0\xBE\xD1\x81\xD1\x82\xD0\xB8"; // ярости
-constexpr const char kFragmentB[] =
-    "\xD1\x80\xD0\xB0\xD0\xB7\xD0\xB4\xD0\xBE\xD1\x80"; // раздор
 std::array<ServerStack, 36> g_serverInv{};
 ServerStack g_serverOffhand{};
 std::string g_lastSide = "B";
 std::string g_pendingSide;
+std::string g_itemA;
+std::string g_itemB;
 
 thread_local bool g_ownPacket = false;
 std::atomic<uintptr_t> g_lastSender{0};
@@ -512,13 +510,91 @@ bool isTotem(void *stack) {
       gameecs::stackItemName(reinterpret_cast<uintptr_t>(stack)));
 }
 
+// Userscript S(): strip Minecraft formatting, normalize case and ё, then
+// compare the entered fragment against localized/custom item names.
+std::string normalizeName(const std::string &input) {
+  std::string out;
+  out.reserve(input.size());
+  for (size_t i = 0; i < input.size();) {
+    const unsigned char c = static_cast<unsigned char>(input[i]);
+    // UTF-8 section sign (U+00A7) followed by one formatting byte.
+    if (c == 0xC2 && i + 2 < input.size() &&
+        static_cast<unsigned char>(input[i + 1]) == 0xA7) {
+      i += 3;
+      continue;
+    }
+    // Legacy &0-&f, &k-&o, &r, &x formatting.
+    if (c == '&' && i + 1 < input.size()) {
+      const char n = input[i + 1];
+      const char l = (n >= 'A' && n <= 'Z') ? static_cast<char>(n - 'A' + 'a') : n;
+      if ((n >= '0' && n <= '9') || (l >= 'a' && l <= 'f') || l == 'k' ||
+          l == 'o' || l == 'r' || l == 'x') {
+        i += 2;
+        continue;
+      }
+    }
+    // Cyrillic А-Я => а-я, Ё => ё.
+    if (c == 0xD0 && i + 1 < input.size()) {
+      const unsigned char n = static_cast<unsigned char>(input[i + 1]);
+      if (n >= 0x90 && n <= 0x9F) {
+        out.push_back(static_cast<char>(0xD0));
+        out.push_back(static_cast<char>(n + 0x20));
+        i += 2;
+        continue;
+      }
+      if (n == 0x81) {
+        out.push_back(static_cast<char>(0xD1));
+        out.push_back(static_cast<char>(0x91));
+        i += 2;
+        continue;
+      }
+      if (n >= 0xA0 && n <= 0xAF) {
+        out.push_back(static_cast<char>(0xD1));
+        out.push_back(static_cast<char>(n - 0x20));
+        i += 2;
+        continue;
+      }
+    }
+    // ё => е, matching the userscript.
+    if (c == 0xD1 && i + 1 < input.size() &&
+        static_cast<unsigned char>(input[i + 1]) == 0x91) {
+      out.push_back(static_cast<char>(0xD0));
+      out.push_back(static_cast<char>(0xB5));
+      i += 2;
+      continue;
+    }
+    out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a')
+                                       : static_cast<char>(c));
+    ++i;
+  }
+  const size_t first = out.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) return "";
+  const size_t last = out.find_last_not_of(" \t\r\n");
+  return out.substr(first, last - first + 1);
+}
+
+bool textHasName(const std::string &text, const std::string &fragment) {
+  if (fragment.empty()) return false;
+  if (text.find(fragment) != std::string::npos) return true;
+  const std::string key = normalizeName(fragment);
+  if (key.empty()) return false;
+  return normalizeName(text).find(key) != std::string::npos;
+}
+
 bool memoryHasFragment(uintptr_t address, size_t size,
                        const std::string &fragment) {
   if (!address || !size || fragment.empty()) return false;
   std::vector<unsigned char> buffer(size);
   if (!aimbot::mem::read(address, buffer.data(), size)) return false;
-  return std::search(buffer.begin(), buffer.end(), fragment.begin(),
-                     fragment.end()) != buffer.end();
+  if (std::search(buffer.begin(), buffer.end(), fragment.begin(),
+                  fragment.end()) != buffer.end()) {
+    return true;
+  }
+  const std::string key = normalizeName(fragment);
+  if (key.empty()) return false;
+  const std::string text(reinterpret_cast<const char *>(buffer.data()),
+                         buffer.size());
+  return normalizeName(text).find(key) != std::string::npos;
 }
 
 // Bounded pointer walk into the Item/ItemStack graph. The custom name sits in
@@ -562,14 +638,17 @@ bool stackHasFragment(const void *stack, const std::string &fragment) {
   if (!stack || fragment.empty()) return false;
   const uintptr_t base = reinterpret_cast<uintptr_t>(stack);
   const std::string identifier = gameecs::stackItemName(base);
-  if (identifier.find(fragment) != std::string::npos) return true;
+  if (textHasName(identifier, fragment)) return true;
+  if (textHasName(itemIdentifier(const_cast<void *>(stack)), fragment)) {
+    return true;
+  }
   return scanPointerGraph(base, kItemStackSize, fragment, 2, 128);
 }
 
 bool serverStackHasFragment(const ServerStack &entry,
                             const std::string &fragment) {
   if (!entry.present || fragment.empty()) return false;
-  if (entry.name.find(fragment) != std::string::npos) return true;
+  if (textHasName(entry.name, fragment)) return true;
   const uintptr_t desc = reinterpret_cast<uintptr_t>(entry.desc.data());
   return scanPointerGraph(desc, entry.desc.size(), fragment, 2, 128);
 }
@@ -1907,8 +1986,8 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
           sourceSnap && sourceSnap->present ? 1 : 0,
           destSnap && destSnap->present ? 1 : 0);
   const bool firstUsable = (sourceSnap && sourceSnap->present) ||
-                           isTotem(first) || stackCount(first) > 0 ||
-                           hasServerStack(first);
+                           stackCount(first) > 0 || hasServerStack(first) ||
+                           firstNet > 0;
   const bool secondUsable = (destSnap && destSnap->present) ||
                             stackCount(second) > 0 || hasServerStack(second);
   if (!firstUsable && !secondUsable) {
@@ -2401,6 +2480,15 @@ void InventorySwap::reset() {
   g_armed.store(false, std::memory_order_relaxed);
 }
 
+void InventorySwap::setItemNames(const std::string &itemA,
+                                const std::string &itemB) {
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  g_itemA = itemA;
+  g_itemB = itemB;
+  diagLog(kTag, "items configured: A=\"%s\" B=\"%s\"", g_itemA.c_str(),
+          g_itemB.c_str());
+}
+
 void InventorySwap::request(bool enabled) {
   diagLog(kTag, "request: enabled=%d previous_status=%d original_slot=%d",
           enabled ? 1 : 0, g_status.load(std::memory_order_relaxed),
@@ -2436,54 +2524,46 @@ void InventorySwap::update() {
   const void *hand = offhandItem(player);
 
   if (pending == Pending::On) {
-    // Auto Talisman target is the offhand (left hand), like the userscript.
-    const std::string fragA(kFragmentA);
-    const std::string fragB(kFragmentB);
+    // Each press swaps the configured pair through the left hand, exactly
+    // like the userscript's A/B cycle. Names come from the mod settings.
+    const std::string fragA = g_itemA;
+    const std::string fragB = g_itemB;
+    if (fragA.empty() && fragB.empty()) {
+      diagLog(kTag, "scan: no item names configured");
+      setError(-1);
+      return;
+    }
     void *offhandStack = const_cast<void *>(hand);
-    const bool offIsTotem =
-        (offhandStack && isTotem(offhandStack)) ||
-        serverStackIsTotem(g_serverOffhand);
-    const bool offA = offIsTotem &&
-                      (serverStackHasFragment(g_serverOffhand, fragA) ||
-                       stackHasFragment(offhandStack, fragA));
-    const bool offB = offIsTotem &&
-                      (serverStackHasFragment(g_serverOffhand, fragB) ||
-                       stackHasFragment(offhandStack, fragB));
+    const bool offA = stackHasFragment(offhandStack, fragA) ||
+                      serverStackHasFragment(g_serverOffhand, fragA);
+    const bool offB = stackHasFragment(offhandStack, fragB) ||
+                      serverStackHasFragment(g_serverOffhand, fragB);
 
     const auto findKey = [&](const std::string &key, int exclude) -> int {
+      if (key.empty()) return -1;
       // The live Inventory is authoritative for the client's own player and
       // its slot indices match the request containers exactly.
       for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
         if (i == exclude) continue;
         void *candidate = itemAt(inventory, i);
-        if (!candidate || !isTotem(candidate)) continue;
+        if (!candidate) continue;
         if (stackHasFragment(candidate, key)) {
           diagLog(kTag, "scan local slot=%d name=%s key=%s", i,
                   itemIdentifier(candidate).c_str(), key.c_str());
           return i;
         }
       }
+      // Server-authoritative worlds hide the API inventory; the packet
+      // snapshot still carries every slot and custom NBT name.
       for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
         if (i == exclude) continue;
         const ServerStack &entry = g_serverInv[i];
-        if (!entry.present || !serverStackIsTotem(entry)) continue;
+        if (!entry.present) continue;
         if (serverStackHasFragment(entry, key)) {
           diagLog(kTag, "scan server slot=%d net=%d name=%s key=%s", i,
                   entry.netId, entry.name.c_str(), key.c_str());
           return i;
         }
-      }
-      return -1;
-    };
-    const auto findTotem = [&](int exclude) -> int {
-      for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
-        if (i == exclude) continue;
-        void *candidate = itemAt(inventory, i);
-        if (candidate && isTotem(candidate)) return i;
-      }
-      for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
-        if (i == exclude) continue;
-        if (serverStackIsTotem(g_serverInv[i])) return i;
       }
       return -1;
     };
@@ -2495,6 +2575,7 @@ void InventorySwap::update() {
     for (int k = 0; k < 2; ++k) {
       const std::string &side = order[k];
       const std::string &key = side == "A" ? fragA : fragB;
+      if (key.empty()) continue;
       const bool already = side == "A" ? offA : offB;
       if (already) continue;
       const int found = findKey(key, -1);
@@ -2506,35 +2587,18 @@ void InventorySwap::update() {
     }
     if (source < 0) {
       if (offA || offB) {
-        // The requested (or the only available) talisman is already in the
-        // offhand; cycling had nothing else to put there.
+        // The other named item is already in the left hand, or only one of
+        // the two names exists; there is nothing to exchange.
         g_lastResult.store(1, std::memory_order_relaxed);
         g_status.store(2, std::memory_order_relaxed);
         g_armed.store(true, std::memory_order_relaxed);
-        diagLog(kTag, "scan: offhand already has A/B, nothing to swap");
+        diagLog(kTag, "scan: offhand already matches a configured name");
         return;
       }
-      // Vanilla fallback keeps the module usable when NBT names are absent.
-      source = findTotem(-1);
-      if (source < 0) {
-        diagLog(kTag, "scan: no A/B/totem in inventory");
-        dumpInventory(player, inventory);
-        setError(-1);
-        return;
-      }
-    }
-    if (source >= 0 &&
-        source < static_cast<int>(g_serverInv.size()) &&
-        g_serverInv[source].present) {
-      const ServerStack &src = g_serverInv[source];
-      void *localSrc = inventory ? itemAt(inventory, source) : nullptr;
-      if (!serverStackIsTotem(src) && !(localSrc && isTotem(localSrc))) {
-        diagLog(kTag,
-                "scan: refusing non-totem source slot=%d name=%s net=%d",
-                source, src.name.c_str(), src.netId);
-        setError(-1);
-        return;
-      }
+      diagLog(kTag, "scan: no configured item in inventory");
+      dumpInventory(player, inventory);
+      setError(-1);
+      return;
     }
     g_pendingSide = targetSide;
     const int32_t srcNet =
@@ -2543,7 +2607,7 @@ void InventorySwap::update() {
             ? g_serverInv[source].netId
             : 0;
     diagLog(kTag, "scan: selected slot=%d side=%s net=%d dest=offhand", source,
-            targetSide.empty() ? "totem" : targetSide.c_str(), srcNet);
+            targetSide.c_str(), srcNet);
     if (!beginPendingSwap(player, inventory, source, Pending::On, -2)) {
       diagLog(kTag, "begin swap on failed slot=%d dest=offhand", source);
       setError(-2);

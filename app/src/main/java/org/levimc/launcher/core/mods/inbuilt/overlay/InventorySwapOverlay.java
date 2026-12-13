@@ -20,11 +20,8 @@ public class InventorySwapOverlay extends BaseOverlayButton {
     private static boolean versionLogged;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private boolean isActive;
-    private boolean wantActive;
-    private boolean initPending;
-    private boolean restoring;
-    private boolean manualOff;
+    private boolean initialized;
+    private boolean busy;
     private int resultAttempts;
 
     public InventorySwapOverlay(Activity activity) {
@@ -41,44 +38,70 @@ public class InventorySwapOverlay extends BaseOverlayButton {
                 || version.versionCode.startsWith(SUPPORTED_VERSION);
     }
 
-    private void requestActivate() {
-        if (initPending || wantActive) return;
-        wantActive = true;
-        initPending = true;
+    @Override
+    protected String getModId() {
+        return ModIds.INVENTORY_SWAP;
+    }
+
+    @Override
+    protected int getIconResource() {
+        return busy ? R.drawable.ic_auto_swap_pressed
+                : R.drawable.ic_auto_swap_normal;
+    }
+
+    @Override
+    protected void onButtonClick() {
+        if (busy) return;
+        InbuiltModManager manager = InbuiltModManager.getInstance(activity);
+        String itemA = manager.getInventorySwapItemA().trim();
+        String itemB = manager.getInventorySwapItemB().trim();
+        if (itemA.isEmpty() && itemB.isEmpty()) {
+            toast(R.string.auto_swap_set_names);
+            return;
+        }
+        if (!isSupportedVersion()) {
+            toast(R.string.auto_swap_unavailable);
+            return;
+        }
+        busy = true;
+        resultAttempts = 0;
+        updateButtonState(true);
+
+        if (initialized) {
+            beginSwap(itemA, itemB);
+            return;
+        }
         InventorySwapMod.initializeAsync(ok -> {
-            initPending = false;
-            if (!wantActive || activity.isFinishing() || activity.isDestroyed()) return;
+            if (!busy || activity.isFinishing() || activity.isDestroyed()) return;
             if (!ok) {
-                wantActive = false;
+                busy = false;
                 updateButtonState(false);
                 toast(R.string.auto_swap_unavailable);
                 return;
             }
-            if (!isSupportedVersion()) {
-                wantActive = false;
-                updateButtonState(false);
-                toast(R.string.auto_swap_unavailable);
-                return;
-            }
-            resultAttempts = 0;
-            InventorySwapMod.setEnabled(true);
-            pollResult();
+            initialized = true;
+            beginSwap(itemA, itemB);
         });
     }
 
-    private void pollResult() {
+    private void beginSwap(String itemA, String itemB) {
+        InventorySwapMod.setItems(itemA, itemB);
+        InventorySwapMod.setEnabled(true);
+        pollSwap();
+    }
+
+    private void pollSwap() {
         mainHandler.postDelayed(() -> {
-            if (!wantActive || initPending || activity.isFinishing() || activity.isDestroyed()) return;
+            if (!busy || activity.isFinishing() || activity.isDestroyed()) return;
             int status = InventorySwapMod.getStatus();
             if (status == 2) {
-                isActive = true;
-                updateButtonState(true);
-                toast(R.string.auto_swap_equipped);
+                busy = false;
+                updateButtonState(false);
+                toast(R.string.auto_swap_swapped);
                 return;
             }
             if (status != 1) {
-                wantActive = false;
-                isActive = false;
+                busy = false;
                 updateButtonState(false);
                 int result = InventorySwapMod.getResult();
                 switch (result) {
@@ -88,86 +111,13 @@ public class InventorySwapOverlay extends BaseOverlayButton {
                 }
                 return;
             }
-            if (++resultAttempts < 60) {
-                pollResult();
+            if (++resultAttempts < 80) {
+                pollSwap();
             } else {
-                wantActive = false;
-                isActive = false;
+                busy = false;
                 updateButtonState(false);
                 toast(R.string.auto_swap_container_unavailable);
             }
-        }, 150L);
-    }
-
-    @Override
-    protected String getModId() {
-        return ModIds.INVENTORY_SWAP;
-    }
-
-    @Override
-    protected int getIconResource() {
-        return isActive ? R.drawable.ic_auto_swap_pressed
-                : R.drawable.ic_auto_swap_normal;
-    }
-
-    @Override
-    public void show(int startX, int startY) {
-        if (!isActive && !manualOff && isSupportedVersion()
-                && InbuiltModManager.getInstance(activity).resolveInbuiltModEnabled(getModId(), false)) {
-            requestActivate();
-        }
-        super.show(startX, startY);
-    }
-
-    @Override
-    protected void onButtonClick() {
-        if (isActive) {
-            restoreOffhand();
-            return;
-        }
-        if (!isSupportedVersion()) {
-            toast(R.string.auto_swap_unavailable);
-            return;
-        }
-        manualOff = false;
-        requestActivate();
-    }
-
-    private void restoreOffhand() {
-        if (restoring) return;
-        restoring = true;
-        manualOff = true;
-        wantActive = false;
-        initPending = false;
-        resultAttempts = 0;
-        InventorySwapMod.setEnabled(false);
-        pollRestore();
-    }
-
-    private void pollRestore() {
-        mainHandler.postDelayed(() -> {
-            if (activity.isFinishing() || activity.isDestroyed()) {
-                restoring = false;
-                return;
-            }
-            int status = InventorySwapMod.getStatus();
-            if (status == 1 && ++resultAttempts < 60) {
-                pollRestore();
-                return;
-            }
-            int result = InventorySwapMod.getResult();
-            boolean restored = status != 1 && result == 2;
-            if (restored) {
-                toast(R.string.auto_swap_restored);
-            } else {
-                // Keep the button active so the next press retries taking the
-                // totem off instead of trying to equip another one.
-                toast(R.string.auto_swap_container_unavailable);
-            }
-            restoring = false;
-            wantActive = false;
-            isActive = !restored;
-            updateButtonState(isActive);
         }, 150L);
     }
 
@@ -183,31 +133,26 @@ public class InventorySwapOverlay extends BaseOverlayButton {
 
     @Override
     public void hide() {
-        wantActive = false;
-        initPending = false;
-        if (isActive) InventorySwapMod.setEnabled(false);
-        isActive = false;
+        busy = false;
+        if (initialized) InventorySwapMod.reset();
         updateButtonState(false);
         super.hide();
     }
 
     @Override
     protected boolean isShortcutActive() {
-        return isActive;
+        return busy;
     }
 
     @Override
     protected boolean autoActivateOnConfig() {
-        return true;
+        return false;
     }
 
     @Override
     public void onModuleConfigDisabled() {
-        wantActive = false;
-        initPending = false;
-        manualOff = false;
-        if (isActive) InventorySwapMod.setEnabled(false);
-        isActive = false;
+        busy = false;
+        if (initialized) InventorySwapMod.reset();
         updateButtonState(false);
     }
 

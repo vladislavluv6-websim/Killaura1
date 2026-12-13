@@ -639,6 +639,28 @@ Java_org_levimc_launcher_core_mods_inbuilt_nativemod_FullbrightMod_nativeIsEnabl
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_org_levimc_launcher_core_mods_inbuilt_nativemod_InventorySwapMod_nativeSetItems(
+    JNIEnv *env, jclass, jstring itemA, jstring itemB) {
+  std::string a;
+  std::string b;
+  if (itemA) {
+    const char *chars = env->GetStringUTFChars(itemA, nullptr);
+    if (chars) {
+      a = chars;
+      env->ReleaseStringUTFChars(itemA, chars);
+    }
+  }
+  if (itemB) {
+    const char *chars = env->GetStringUTFChars(itemB, nullptr);
+    if (chars) {
+      b = chars;
+      env->ReleaseStringUTFChars(itemB, chars);
+    }
+  }
+  aimbot::InventorySwap::instance().setItemNames(a, b);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_org_levimc_launcher_core_mods_inbuilt_nativemod_InventorySwapMod_nativeSetEnabled(
     JNIEnv *, jclass, jboolean enabled) {
   aimbot::InventorySwap::instance().request(enabled == JNI_TRUE);
