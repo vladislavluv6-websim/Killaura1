@@ -729,15 +729,13 @@ void appendRegistryText(std::string &out, const std::string &text) {
 }
 
 bool compoundRoot(uintptr_t compound, uintptr_t &root) {
-  if (!aimbot::mem::isPlausiblePointer(
-          reinterpret_cast<void *>(compound))) {
+  if (!aimbot::mem::isPlausiblePointer(compound)) {
     return false;
   }
   for (const uintptr_t base : {compound + 0x08, compound}) {
     uintptr_t candidate = 0;
     if (!aimbot::mem::read(base + 0x08, candidate) || !candidate ||
-        !aimbot::mem::isPlausiblePointer(
-            reinterpret_cast<void *>(candidate))) {
+        !aimbot::mem::isPlausiblePointer(candidate)) {
       continue;
     }
     std::string key;
@@ -769,7 +767,7 @@ void collectListText(uintptr_t list, std::string &out, int depth,
   for (uintptr_t i = 0; i < count && budget > 0; ++i) {
     uintptr_t tag = 0;
     if (!aimbot::mem::read(begin + i * sizeof(uintptr_t), tag) || !tag ||
-        !aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(tag))) {
+        !aimbot::mem::isPlausiblePointer(tag)) {
       continue;
     }
     --budget;
@@ -793,7 +791,7 @@ void collectCompoundText(uintptr_t compound, std::string &out, int depth,
     const uintptr_t node = stack.back();
     stack.pop_back();
     if (!node || !seen.insert(node).second) continue;
-    if (!aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(node))) {
+    if (!aimbot::mem::isPlausiblePointer(node)) {
       continue;
     }
     --budget;
@@ -831,8 +829,7 @@ void extractRegistryText(uintptr_t element, std::string &out) {
   for (uintptr_t offset = 0x18; offset <= 0x40; offset += 0x08) {
     uintptr_t compound = 0;
     if (aimbot::mem::read(element + offset, compound) && compound &&
-        aimbot::mem::isPlausiblePointer(
-            reinterpret_cast<void *>(compound))) {
+        aimbot::mem::isPlausiblePointer(compound)) {
       uintptr_t vptr = 0;
       if (aimbot::mem::read(compound, vptr) &&
           aimbot::mem::isGameAddress(reinterpret_cast<void *>(vptr))) {
@@ -869,8 +866,8 @@ void parseItemRegistry(void *packet) {
     std::memcpy(&begin, buf + voff, sizeof(begin));
     std::memcpy(&end, buf + voff + 0x08, sizeof(end));
     if (!begin || !end || end <= begin ||
-        !aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(begin)) ||
-        !aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(end))) {
+        !aimbot::mem::isPlausiblePointer(begin) ||
+        !aimbot::mem::isPlausiblePointer(end)) {
       continue;
     }
     const uintptr_t bytes = end - begin;
