@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <string>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "pl/memory/Hook.hpp"
@@ -116,6 +118,8 @@ std::atomic<bool> g_armed{false};
 constexpr uintptr_t kContainerOpenHandle = 0xcc52328;
 constexpr uintptr_t kContainerCloseHandle = 0xcc523f8;
 constexpr uintptr_t kItemStackResponseHandle = 0xcc54efc;
+// PacketHandlerDispatcherInstance<ItemRegistryPacket,0>::handle (0xA2).
+constexpr uintptr_t kItemRegistryHandle = 0xcc555e4;
 constexpr uintptr_t kLoopbackSend = 0xcc8934c;
 constexpr uintptr_t kLoopbackSendTo = 0xcc893d8;
 constexpr uintptr_t kLoopbackSendToServer = 0xcc89550;
@@ -203,6 +207,13 @@ struct ServerStack {
 
 std::array<ServerStack, 36> g_serverInv{};
 ServerStack g_serverOffhand{};
+
+struct RegistryDef {
+  std::string name;
+  std::string text;
+  int runtimeId = -1;
+};
+std::unordered_map<std::string, RegistryDef> g_itemRegistry;
 std::string g_lastSide = "B";
 std::string g_pendingSide;
 std::string g_itemA;
@@ -226,6 +237,7 @@ using LoopbackSendToFn = void (*)(void *, void *, uint8_t, void *);
 PacketHandleFn g_openHandlerOriginal = nullptr;
 PacketHandleFn g_closeHandlerOriginal = nullptr;
 PacketHandleFn g_responseHandlerOriginal = nullptr;
+PacketHandleFn g_registryHandlerOriginal = nullptr;
 LoopbackSendFn g_sendOriginal = nullptr;
 LoopbackSendFn g_sendToOriginal = nullptr;
 LoopbackSendFn g_sendToServerOriginal = nullptr;
@@ -689,14 +701,280 @@ bool stackHasFragment(const void *stack, const std::string &fragment) {
   return false;
 }
 
+bool usableRegistryText(const std::string &text) {
+  if (text.size() < 2 || text.size() > 4096) return false;
+  bool graphic = false;
+  for (const unsigned char c : text) {
+    if (c == 0 || c == 0x7f) return false;
+    if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') return false;
+    if (c >= 0x20) graphic = true;
+  }
+  return graphic;
+}
+
+bool looksLikeItemIdentifier(const std::string &text) {
+  if (text.size() < 3 || text.size() > 160) return false;
+  if (text.find(':') == std::string::npos) return false;
+  for (const unsigned char c : text) {
+    if (c <= 0x20 || c >= 0x7f) return false;
+  }
+  return true;
+}
+
+void appendRegistryText(std::string &out, const std::string &text) {
+  if (!usableRegistryText(text) || out.size() >= 32768) return;
+  if (out.find(text) != std::string::npos) return;
+  if (!out.empty()) out.push_back('\n');
+  out.append(text);
+}
+
+bool compoundRoot(uintptr_t compound, uintptr_t &root) {
+  if (!aimbot::mem::isPlausiblePointer(
+          reinterpret_cast<void *>(compound))) {
+    return false;
+  }
+  for (const uintptr_t base : {compound + 0x08, compound}) {
+    uintptr_t candidate = 0;
+    if (!aimbot::mem::read(base + 0x08, candidate) || !candidate ||
+        !aimbot::mem::isPlausiblePointer(
+            reinterpret_cast<void *>(candidate))) {
+      continue;
+    }
+    std::string key;
+    if ((readStdStringAt(candidate + 0x20, key) ||
+         readStdStringAt(candidate + 0x18, key)) &&
+        usableRegistryText(key)) {
+      root = candidate;
+      return true;
+    }
+  }
+  return false;
+}
+
+void collectCompoundText(uintptr_t compound, std::string &out, int depth,
+                         int &budget);
+
+void collectListText(uintptr_t list, std::string &out, int depth,
+                     int &budget) {
+  if (depth > 5 || budget <= 0) return;
+  uintptr_t begin = 0;
+  uintptr_t end = 0;
+  if (!aimbot::mem::read(list + 0x08, begin) ||
+      !aimbot::mem::read(list + 0x10, end) || !begin || end <= begin ||
+      (end - begin) % sizeof(uintptr_t) != 0) {
+    return;
+  }
+  const uintptr_t count = (end - begin) / sizeof(uintptr_t);
+  if (count == 0 || count > 128) return;
+  for (uintptr_t i = 0; i < count && budget > 0; ++i) {
+    uintptr_t tag = 0;
+    if (!aimbot::mem::read(begin + i * sizeof(uintptr_t), tag) || !tag ||
+        !aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(tag))) {
+      continue;
+    }
+    --budget;
+    std::string value;
+    if (readStdStringAt(tag + 0x08, value)) appendRegistryText(out, value);
+    uintptr_t root = 0;
+    if (compoundRoot(tag, root)) {
+      collectCompoundText(tag, out, depth + 1, budget);
+    }
+  }
+}
+
+void collectCompoundText(uintptr_t compound, std::string &out, int depth,
+                         int &budget) {
+  if (!compound || depth > 5 || budget <= 0) return;
+  uintptr_t root = 0;
+  if (!compoundRoot(compound, root)) return;
+  std::unordered_set<uintptr_t> seen;
+  std::vector<uintptr_t> stack{root};
+  while (!stack.empty() && budget > 0) {
+    const uintptr_t node = stack.back();
+    stack.pop_back();
+    if (!node || !seen.insert(node).second) continue;
+    if (!aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(node))) {
+      continue;
+    }
+    --budget;
+    uintptr_t left = 0;
+    uintptr_t right = 0;
+    aimbot::mem::read(node, left);
+    aimbot::mem::read(node + 0x08, right);
+    if (left) stack.push_back(left);
+    if (right) stack.push_back(right);
+    for (const uintptr_t valueOffset : {0x20, 0x18}) {
+      std::string key;
+      if (readStdStringAt(node + valueOffset, key)) {
+        appendRegistryText(out, key);
+      }
+      const uintptr_t variant = node + valueOffset + 0x18;
+      for (uintptr_t offset = 0; offset < 0x40; offset += 0x08) {
+        std::string value;
+        if (readStdStringAt(variant + offset, value)) {
+          appendRegistryText(out, value);
+        }
+      }
+      unsigned char type = 0xff;
+      aimbot::mem::read(variant + 0x28, type);
+      if (type == 9) {
+        collectListText(variant, out, depth + 1, budget);
+      } else if (type == 10) {
+        collectCompoundText(variant, out, depth + 1, budget);
+      }
+    }
+  }
+}
+
+void extractRegistryText(uintptr_t element, std::string &out) {
+  int budget = 2048;
+  for (uintptr_t offset = 0x18; offset <= 0x40; offset += 0x08) {
+    uintptr_t compound = 0;
+    if (aimbot::mem::read(element + offset, compound) && compound &&
+        aimbot::mem::isPlausiblePointer(
+            reinterpret_cast<void *>(compound))) {
+      uintptr_t vptr = 0;
+      if (aimbot::mem::read(compound, vptr) &&
+          aimbot::mem::isGameAddress(reinterpret_cast<void *>(vptr))) {
+        collectCompoundText(compound, out, 0, budget);
+      }
+    }
+    uintptr_t inlineVptr = 0;
+    if (aimbot::mem::read(element + offset, inlineVptr) && inlineVptr &&
+        aimbot::mem::isGameAddress(
+            reinterpret_cast<void *>(inlineVptr))) {
+      collectCompoundText(element + offset, out, 0, budget);
+    }
+    std::string inlineNbt;
+    if (readStdStringAt(element + offset, inlineNbt) &&
+        looksLikeNbt(inlineNbt)) {
+      appendRegistryText(out, inlineNbt);
+    }
+  }
+}
+
+void parseItemRegistry(void *packet) {
+  unsigned char buf[0x140]{};
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(packet), buf,
+                         sizeof(buf))) {
+    return;
+  }
+  uintptr_t bestBegin = 0;
+  size_t bestStride = 0;
+  size_t bestCount = 0;
+  uintptr_t bestOffset = 0;
+  for (uintptr_t voff = 0x20; voff + 0x10 <= sizeof(buf); voff += 0x08) {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+    std::memcpy(&begin, buf + voff, sizeof(begin));
+    std::memcpy(&end, buf + voff + 0x08, sizeof(end));
+    if (!begin || !end || end <= begin ||
+        !aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(begin)) ||
+        !aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(end))) {
+      continue;
+    }
+    const uintptr_t bytes = end - begin;
+    if (bytes < 0x20 || bytes > 8 * 1024 * 1024) continue;
+    for (size_t stride = 0x20; stride <= 0x100; stride += 0x08) {
+      if (bytes % stride != 0) continue;
+      const size_t count = bytes / stride;
+      if (count == 0 || count > 20000) continue;
+      const size_t samples[5] = {0, 1, 2, count / 2, count - 1};
+      int checked = 0;
+      int matched = 0;
+      for (const size_t index : samples) {
+        if (index >= count) continue;
+        if (checked > 0 && index == samples[checked - 1]) continue;
+        std::string name;
+        if (readStdStringAt(begin + index * stride, name) &&
+            looksLikeItemIdentifier(name)) {
+          ++matched;
+        }
+        ++checked;
+      }
+      if (checked < 2 || matched != checked) continue;
+      if (!bestStride || stride < bestStride ||
+          (stride == bestStride && count > bestCount)) {
+        bestBegin = begin;
+        bestStride = stride;
+        bestCount = count;
+        bestOffset = voff;
+      }
+      break;
+    }
+  }
+  if (!bestStride) {
+    diagLog(kTag, "registry: no item vector found packet=%p", packet);
+    for (uintptr_t off = 0; off < 0x80; off += 0x10) {
+      diagLog(kTag,
+              "registry raw +%02llx: %016llx %016llx",
+              static_cast<unsigned long long>(off),
+              static_cast<unsigned long long>(
+                  *reinterpret_cast<uint64_t *>(buf + off)),
+              static_cast<unsigned long long>(
+                  *reinterpret_cast<uint64_t *>(buf + off + 0x08)));
+    }
+    return;
+  }
+  std::unordered_map<std::string, RegistryDef> parsed;
+  size_t withText = 0;
+  for (size_t i = 0; i < bestCount; ++i) {
+    const uintptr_t element = bestBegin + i * bestStride;
+    RegistryDef def;
+    if (!readStdStringAt(element, def.name) ||
+        !looksLikeItemIdentifier(def.name)) {
+      continue;
+    }
+    int16_t runtimeId = 0;
+    if (aimbot::mem::read(element + 0x18, runtimeId)) {
+      def.runtimeId = runtimeId;
+    }
+    extractRegistryText(element, def.text);
+    if (!def.text.empty()) ++withText;
+    parsed[normalizeName(def.name)] = std::move(def);
+  }
+  std::string sample;
+  size_t shown = 0;
+  for (const auto &pair : parsed) {
+    if (!sample.empty()) sample.push_back(',');
+    sample += pair.second.name;
+    if (pair.second.text.empty()) sample += "(no-nbt)";
+    if (++shown >= 4) break;
+  }
+  const size_t parsedCount = parsed.size();
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_itemRegistry.swap(parsed);
+  }
+  diagLog(kTag,
+          "registry: vector=+0x%llx stride=0x%zx count=%zu parsed=%zu "
+          "withText=%zu sample=%s",
+          static_cast<unsigned long long>(bestOffset), bestStride, bestCount,
+          parsedCount, withText, sample.c_str());
+}
+
 bool serverStackHasFragment(const ServerStack &entry,
                             const std::string &fragment) {
   if (!entry.present || fragment.empty()) return false;
   if (textHasName(entry.name, fragment)) return true;
   if (textHasName(entry.displayName, fragment)) return true;
+  std::string spaced = entry.name;
+  for (char &ch : spaced) {
+    if (ch == '_' || ch == ':' || ch == '.' || ch == '/') ch = ' ';
+  }
+  if (textHasName(spaced, fragment)) return true;
   const std::string key = normalizeName(fragment);
-  if (key.empty() || entry.userData.empty()) return false;
-  return normalizeName(entry.userData).find(key) != std::string::npos;
+  if (key.empty()) return false;
+  if (!entry.userData.empty() &&
+      normalizeName(entry.userData).find(key) != std::string::npos) {
+    return true;
+  }
+  const auto it = g_itemRegistry.find(normalizeName(entry.name));
+  if (it != g_itemRegistry.end() &&
+      textHasName(it->second.text, fragment)) {
+    return true;
+  }
+  return false;
 }
 
 // The script's name filter must never match a potion/crossbow: only stacks
@@ -2304,6 +2582,17 @@ extern "C" void inventorySendToServerDetour(void *self, void *packet) {
   if (g_sendToServerOriginal) g_sendToServerOriginal(self, packet);
 }
 
+extern "C" void inventoryRegistryHandleDetour(void *self,
+                                              void *networkIdentifier,
+                                              void *netEventCallback,
+                                              void **packet) {
+  if (packet && *packet) parseItemRegistry(*packet);
+  if (g_registryHandlerOriginal) {
+    g_registryHandlerOriginal(self, networkIdentifier, netEventCallback,
+                              packet);
+  }
+}
+
 extern "C" {
 using InventoryHandleFn = void (*)(void *, void *, void *, void **);
 InventoryHandleFn g_probeOriginals[8]{};
@@ -2478,6 +2767,22 @@ void InventorySwap::installPacketHooks(uintptr_t libStart) {
   install(kItemStackResponseHandle,
           reinterpret_cast<void *>(&inventoryResponseHandleDetour),
           reinterpret_cast<void **>(&g_responseHandlerOriginal), "response");
+  {
+    uint32_t registryPrologue = 0;
+    if (aimbot::mem::read(libStart + kItemRegistryHandle, registryPrologue) &&
+        registryPrologue == 0xf9400048u) {
+      const int result = pl::memory::hook(
+          reinterpret_cast<void *>(libStart + kItemRegistryHandle),
+          reinterpret_cast<void *>(&inventoryRegistryHandleDetour),
+          reinterpret_cast<void **>(&g_registryHandlerOriginal));
+      diagLog(kTag, "hook registry target=%p result=%d",
+              reinterpret_cast<void *>(libStart + kItemRegistryHandle),
+              result);
+    } else {
+      diagLog(kTag, "hook registry skipped prologue=0x%08x",
+              registryPrologue);
+    }
+  }
   install(kLoopbackSend, reinterpret_cast<void *>(&inventorySendDetour),
           reinterpret_cast<void **>(&g_sendOriginal), "send");
   install(kLoopbackSendTo, reinterpret_cast<void *>(&inventorySendToDetour),
