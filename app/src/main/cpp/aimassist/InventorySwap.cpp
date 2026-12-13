@@ -594,7 +594,7 @@ bool readStdStringAt(uintptr_t address, std::string &out) {
     std::memcpy(&size, head + 8, sizeof(size));
     std::memcpy(&data, head + 16, sizeof(data));
     if (size == 0 || size > 8192 ||
-        !aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(data))) {
+        !aimbot::mem::isPlausiblePointer(data)) {
       return false;
     }
     std::vector<char> buffer(static_cast<size_t>(size));
