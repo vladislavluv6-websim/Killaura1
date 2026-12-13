@@ -134,7 +134,8 @@ constexpr int64_t kOpenAckTimeoutMs = 3000;
 // snapshot with fresh net ids. The offhand descriptor can arrive a few frames
 // later than the slot list; submitting immediately reuses the old offhand id
 // and the server rejects the request. Let the snapshot settle first.
-constexpr int64_t kOpenSettleMs = 100;
+constexpr int64_t kOpenSettleMs = 30;
+constexpr int64_t kScanWaitMs = 500;
 constexpr int64_t kServerIdTimeoutMs = 2000;
 constexpr int64_t kResponseTimeoutMs = 2500;
 constexpr int64_t kLateWindowMs = 800;
@@ -172,6 +173,8 @@ struct PendingSwap {
   bool ownsScreen = false;
   bool openAcknowledged = false;
   bool packetOnly = false;
+  bool scanOnly = false;
+  bool rescanAfterAck = false;
   int retries = 0;
   int response = -1;
   SlotResult firstResult{};
@@ -1993,8 +1996,155 @@ bool submitPendingRequestLocked() {
   return true;
 }
 
+
+// Choose the next configured item to move into the left hand. This is used
+// both for the initial press and again after the hidden inventory snapshot
+// has been refreshed, so a slot move or a fresh relog is picked up without
+// asking the player to open the inventory manually.
+bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
+                                std::string &side) {
+  source = -1;
+  side.clear();
+  const std::string fragA = g_itemA;
+  const std::string fragB = g_itemB;
+  if (fragA.empty() && fragB.empty()) {
+    diagLog(kTag, "scan: no item names configured");
+    return false;
+  }
+  void *offhand = const_cast<void *>(offhandItem(player));
+  const bool offA = stackHasFragment(offhand, fragA) ||
+                    serverStackHasFragment(g_serverOffhand, fragA);
+  const bool offB = stackHasFragment(offhand, fragB) ||
+                    serverStackHasFragment(g_serverOffhand, fragB);
+  const auto findKey = [&](const std::string &key, int exclude) -> int {
+    if (key.empty()) return -1;
+    for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
+      if (i == exclude) continue;
+      const ServerStack &entry = g_serverInv[i];
+      if (!entry.present) continue;
+      if (serverStackHasFragment(entry, key)) {
+        diagLog(kTag, "scan server slot=%d net=%d name=%s custom=%s key=%s", i,
+                entry.netId, entry.name.c_str(), entry.displayName.c_str(),
+                key.c_str());
+        return i;
+      }
+    }
+    if (!inventory) return -1;
+    for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
+      if (i == exclude) continue;
+      void *candidate = itemAt(inventory, i);
+      if (!candidate) continue;
+      if (stackHasFragment(candidate, key)) {
+        diagLog(kTag, "scan local slot=%d name=%s key=%s", i,
+                itemIdentifier(candidate).c_str(), key.c_str());
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  const bool preferB = (offA && !offB) || (!offB && g_lastSide == "A");
+  const std::string order[2] = {preferB ? "B" : "A", preferB ? "A" : "B"};
+  for (int k = 0; k < 2; ++k) {
+    const std::string &key = order[k] == "A" ? fragA : fragB;
+    if (key.empty()) continue;
+    const bool already = order[k] == "A" ? offA : offB;
+    if (already) continue;
+    const int found = findKey(key, -1);
+    if (found >= 0) {
+      source = found;
+      side = order[k];
+      break;
+    }
+  }
+  if (source < 0) {
+    diagLog(kTag, "scan: no configured item to swap (offA=%d offB=%d)",
+            offA ? 1 : 0, offB ? 1 : 0);
+    dumpInventory(player, inventory);
+    return false;
+  }
+  return true;
+}
+
+// Rebuild a pending swap from the latest server snapshot. Called after the
+// hidden ContainerOpen acknowledgement and again after a rejected request,
+// which is what makes relogging and moving a stack to another slot work on the
+// first click without opening the inventory by hand.
+bool resolveScanLocked(PendingSwap &task) {
+  if (!task.scanOnly && !task.rescanAfterAck) return true;
+  int source = -1;
+  std::string side;
+  if (!findConfiguredSourceLocked(task.player, task.inventory, source, side)) {
+    // The full InventoryContent snapshot can arrive a frame or two after the
+    // ContainerOpen ack. Keep waiting briefly before declaring the item gone.
+    if ((task.scanOnly || task.rescanAfterAck) &&
+        nowMs() - task.started < kScanWaitMs) {
+      return false;
+    }
+    task.response = 254;
+    return false;
+  }
+  task.kind = Pending::On;
+  task.sourceSlot = source;
+  task.destSlot = -2;
+  task.scanOnly = false;
+  task.rescanAfterAck = false;
+  uint8_t container = kContainerHotbar;
+  uint8_t requestSlot = 0;
+  combinedSlotInfo(source, container, requestSlot);
+  task.firstContainer = container;
+  task.firstRequestSlot = requestSlot;
+  task.secondContainer = kContainerOffhand;
+  task.secondRequestSlot = kOffhandRequestSlot;
+
+  const ServerStack *sourceSnap =
+      source < static_cast<int>(g_serverInv.size()) ? &g_serverInv[source]
+                                                    : nullptr;
+  const ServerStack *destSnap = &g_serverOffhand;
+  void *sourceStack = task.inventory ? itemAt(task.inventory, source) : nullptr;
+  void *destStack = const_cast<void *>(offhandItem(task.player));
+  int32_t firstNet = sourceSnap && sourceSnap->present ? sourceSnap->netId : 0;
+  int32_t secondNet = destSnap && destSnap->present ? destSnap->netId : 0;
+  int32_t localNet = 0;
+  if (firstNet <= 0 && serverStackId(sourceStack, localNet)) firstNet = localNet;
+  localNet = 0;
+  if (secondNet <= 0 && serverStackId(destStack, localNet)) secondNet = localNet;
+  task.firstNet = firstNet;
+  task.secondNet = secondNet;
+  task.firstCount = sourceSnap && sourceSnap->present && sourceSnap->count > 0
+                        ? sourceSnap->count
+                        : stackCount(sourceStack);
+  task.secondCount = destSnap && destSnap->present && destSnap->count > 0
+                         ? destSnap->count
+                         : stackCount(destStack);
+  g_pendingSide = side;
+  diagLog(kTag,
+          "resolve: slot=%d side=%s firstnet=%d firstc=%d secondnet=%d "
+          "secondc=%d",
+          source, side.c_str(), task.firstNet, task.firstCount, task.secondNet,
+          task.secondCount);
+  if (task.firstNet <= 0) {
+    if (nowMs() - task.started < kScanWaitMs) return false;
+    task.response = 254;
+    return false;
+  }
+  return true;
+}
+
 void finishPendingLocked(const char *reason) {
   auto &task = g_pending;
+  if (task.response == 254) {
+    diagLog(kTag, "finish: refreshed snapshot has no configured item");
+    g_lastResult.store(-1, std::memory_order_relaxed);
+    g_status.store(0, std::memory_order_relaxed);
+    g_armed.store(false, std::memory_order_relaxed);
+    g_originalSlot.store(-1, std::memory_order_relaxed);
+    g_pendingSide.clear();
+    if (task.ownsScreen || g_session.open) releaseSessionLocked();
+    if (task.submitted) retireRequest(task.request, nowMs());
+    g_pending = PendingSwap{};
+    return;
+  }
   bool accepted = false;
   const bool timedOut =
       task.submitted
@@ -2022,11 +2172,15 @@ void finishPendingLocked(const char *reason) {
     // rejection comes back, so resubmit once with the refreshed ids while the
     // hidden window is still open.
     if (task.submitted) retireRequest(task.request, nowMs());
-    diagLog(kTag, "finish: retrying rejected swap with refreshed ids");
+    diagLog(kTag, "finish: retrying rejected swap with refreshed snapshot");
     ++task.retries;
     task.submitted = false;
     task.submittedAt = 0;
     task.response = -1;
+    // The rejection usually means the scanned slot was stale (the player
+    // moved the stack, or the server had already rotated the item ids).
+    // Rebuild the request from the snapshot instead of resending old ids.
+    task.scanOnly = true;
     return;
   }
   void *first = nullptr;
@@ -2214,7 +2368,12 @@ void advanceHiddenSession() {
           now - task.started < kOpenSettleMs) {
         return;
       }
-      if (!submitPendingRequestLocked()) task.response = 255;
+      if (!resolveScanLocked(task)) {
+        // response 254 means the refreshed snapshot still has no configured
+        // item; finishPendingLocked turns that into the "not found" result.
+      } else if (!submitPendingRequestLocked()) {
+        task.response = 255;
+      }
     } else {
     if (!task.openAcknowledged && now - task.started < kOpenAckTimeoutMs) {
       return;
@@ -2421,6 +2580,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   task.inventory = inventory;
   task.sourceSlot = inventorySlot;
   task.destSlot = destSlot;
+  task.rescanAfterAck = kind == Pending::On;
   // The userscript silently opens the player inventory before sending the
   // direct swap; servers ignore ItemStackRequest with no inventory window.
   task.ownsScreen = sender != nullptr;
@@ -2491,6 +2651,64 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   }
   diagLog(kTag, "pending swap kind=%d slot=%d req=%d", static_cast<int>(kind),
           inventorySlot, task.request);
+  return true;
+}
+
+
+// Start a hidden inventory session whose only job is to refresh the server
+// snapshot and then let resolveScanLocked() build the swap. Used when the
+// first scan misses (fresh relog) so the feature repairs itself.
+bool beginScanRefresh(void *player, void *inventory) {
+  if (!player) return false;
+  if (g_pending.active || g_session.open || g_session.closeAckPending ||
+      nowMs() < g_session.lateUntil) {
+    return false;
+  }
+  void *client = ClientBridge::instance().getClientInstance();
+  uintptr_t playerVtable = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
+    return false;
+  }
+  const uintptr_t base = aimbot::mem::gameBase(
+      reinterpret_cast<const void *>(playerVtable));
+  if (!base) return false;
+  void *sender = findPacketSender(client, base);
+  if (!sender) {
+    diagLog(kTag, "scan refresh: packet sender not cached yet");
+    return false;
+  }
+
+  PendingSwap task{};
+  task.active = true;
+  task.kind = Pending::On;
+  task.player = player;
+  task.inventory = inventory;
+  task.sourceSlot = -1;
+  task.destSlot = -2;
+  task.packetOnly = true;
+  task.scanOnly = true;
+  task.ownsScreen = true;
+  task.request = g_nextRequest;
+  g_nextRequest -= 2;
+  if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
+  task.started = nowMs();
+
+  g_pending = task;
+  g_session.player = player;
+  g_session.sender = sender;
+  g_session.base = base;
+  g_session.open = true;
+  g_session.acknowledged = false;
+  g_session.closeAckPending = false;
+  g_session.lateUntil = 0;
+  g_session.touched = task.started;
+  if (!openHiddenInventory(player, base, sender)) {
+    diagLog(kTag, "scan refresh: hidden open send failed");
+    g_session = InventorySession{};
+    g_pending = PendingSwap{};
+    return false;
+  }
+  diagLog(kTag, "pending scan refresh req=%d", task.request);
   return true;
 }
 
@@ -2951,77 +3169,23 @@ void InventorySwap::update() {
   const void *hand = offhandItem(player);
 
   if (pending == Pending::On) {
-    // Each press swaps the configured pair through the left hand, exactly
-    // like the userscript's A/B cycle. Names come from the mod settings.
-    const std::string fragA = g_itemA;
-    const std::string fragB = g_itemB;
-    if (fragA.empty() && fragB.empty()) {
+    if (g_itemA.empty() && g_itemB.empty()) {
       diagLog(kTag, "scan: no item names configured");
       setError(-1);
       return;
     }
-    void *offhandStack = const_cast<void *>(hand);
-    const bool offA = stackHasFragment(offhandStack, fragA) ||
-                      serverStackHasFragment(g_serverOffhand, fragA);
-    const bool offB = stackHasFragment(offhandStack, fragB) ||
-                      serverStackHasFragment(g_serverOffhand, fragB);
-
-    const auto findKey = [&](const std::string &key, int exclude) -> int {
-      if (key.empty()) return -1;
-      // The packet snapshot is authoritative and carries the server's custom
-      // NBT names even when the local Inventory is empty or hidden.
-      for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
-        if (i == exclude) continue;
-        const ServerStack &entry = g_serverInv[i];
-        if (!entry.present) continue;
-        if (serverStackHasFragment(entry, key)) {
-          diagLog(kTag, "scan server slot=%d net=%d name=%s custom=%s key=%s",
-                  i, entry.netId, entry.name.c_str(),
-                  entry.displayName.c_str(), key.c_str());
-          return i;
-        }
-      }
-      // Fall back to the live Inventory only for stacks whose identifier is a
-      // strict match. Broad memory matching here used to pick random items.
-      if (!inventory) return -1;
-      for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
-        if (i == exclude) continue;
-        void *candidate = itemAt(inventory, i);
-        if (!candidate) continue;
-        if (stackHasFragment(candidate, key)) {
-          diagLog(kTag, "scan local slot=%d name=%s key=%s", i,
-                  itemIdentifier(candidate).c_str(), key.c_str());
-          return i;
-        }
-      }
-      return -1;
-    };
-
-    const bool preferB = (offA && !offB) || (!offB && g_lastSide == "A");
-    const std::string order[2] = {preferB ? "B" : "A", preferB ? "A" : "B"};
     int source = -1;
     std::string targetSide;
-    for (int k = 0; k < 2; ++k) {
-      const std::string &side = order[k];
-      const std::string &key = side == "A" ? fragA : fragB;
-      if (key.empty()) continue;
-      const bool already = side == "A" ? offA : offB;
-      if (already) continue;
-      const int found = findKey(key, -1);
-      if (found >= 0) {
-        source = found;
-        targetSide = side;
-        break;
+    if (!findConfiguredSourceLocked(player, inventory, source, targetSide)) {
+      // The snapshot can be empty right after a relog, or still point at the
+      // old slot after the player rearranged the inventory. Open the hidden
+      // window and rescan once the server mirrors the fresh content instead of
+      // failing and making the user open the inventory manually.
+      diagLog(kTag, "scan: refreshing hidden inventory before swap");
+      if (!beginScanRefresh(player, inventory)) {
+        diagLog(kTag, "scan refresh: could not start session");
+        setError(-2);
       }
-    }
-    if (source < 0) {
-      // Either the other item is already in the left hand or only one of the
-      // two configured names exists. There is no exchange to perform, so do
-      // not pretend that something was swapped.
-      diagLog(kTag, "scan: no configured item to swap (offA=%d offB=%d)",
-              offA ? 1 : 0, offB ? 1 : 0);
-      dumpInventory(player, inventory);
-      setError(-1);
       return;
     }
     g_pendingSide = targetSide;
