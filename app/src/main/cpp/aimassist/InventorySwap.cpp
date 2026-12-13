@@ -1708,6 +1708,52 @@ bool suppressIncomingResponse(void *packet) {
 bool submitPendingRequestLocked() {
   if (!g_pending.active || g_pending.submitted) return false;
   auto &task = g_pending;
+
+  // The hidden inventory open makes the server resend its container snapshot
+  // with fresh stack net ids. A request built from the ids captured before
+  // that update is rejected (every second swap with the same slot). Refresh
+  // the ids from the latest server snapshot right before serializing.
+  if (task.packetOnly) {
+    const bool validSlot =
+        task.sourceSlot >= 0 &&
+        task.sourceSlot < static_cast<int>(g_serverInv.size());
+    const ServerStack *firstSnap = nullptr;
+    const ServerStack *secondSnap = nullptr;
+    if (task.kind == Pending::On) {
+      if (validSlot) firstSnap = &g_serverInv[task.sourceSlot];
+      secondSnap = &g_serverOffhand;
+    } else {
+      firstSnap = &g_serverOffhand;
+      if (validSlot) secondSnap = &g_serverInv[task.sourceSlot];
+    }
+    if (firstSnap && firstSnap->present && firstSnap->netId > 0) {
+      if (firstSnap->netId != task.firstNet) {
+        diagLog(kTag, "submit: refresh first net %d -> %d", task.firstNet,
+                firstSnap->netId);
+      }
+      task.firstNet = firstSnap->netId;
+      if (firstSnap->count > 0) task.firstCount = firstSnap->count;
+    }
+    if (secondSnap && secondSnap->present && secondSnap->netId > 0) {
+      if (secondSnap->netId != task.secondNet) {
+        diagLog(kTag, "submit: refresh second net %d -> %d", task.secondNet,
+                secondSnap->netId);
+      }
+      task.secondNet = secondSnap->netId;
+      if (secondSnap->count > 0) task.secondCount = secondSnap->count;
+    }
+    if (task.kind == Pending::On && firstSnap && firstSnap->present &&
+        !g_pendingSide.empty()) {
+      const std::string &key =
+          g_pendingSide == "A" ? g_itemA : g_itemB;
+      if (!key.empty() && !serverStackHasFragment(*firstSnap, key)) {
+        diagLog(kTag, "submit: source slot no longer matches %s",
+                key.c_str());
+        return false;
+      }
+    }
+  }
+
   void *first = nullptr;
   void *second = nullptr;
   if (!task.packetOnly) {
