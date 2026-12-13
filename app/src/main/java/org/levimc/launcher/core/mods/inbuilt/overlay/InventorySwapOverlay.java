@@ -111,14 +111,14 @@ public class InventorySwapOverlay extends BaseOverlayButton {
                 }
                 return;
             }
-            if (++resultAttempts < 200) {
+            if (++resultAttempts < 500) {
                 pollSwap();
             } else {
                 busy = false;
                 updateButtonState(false);
                 toast(R.string.auto_swap_container_unavailable);
             }
-        }, 40L);
+        }, 16L);
     }
 
     private void updateButtonState(boolean active) {

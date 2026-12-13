@@ -130,17 +130,12 @@ constexpr uintptr_t kItemStackItem = 0x08;
 constexpr uintptr_t kItemStackAux = 0x20;
 constexpr uintptr_t kItemStackCount = 0x22;
 constexpr int64_t kOpenAckTimeoutMs = 3000;
-// After the server mirrors the hidden ContainerOpen it resends the container
-// snapshot with fresh net ids. The offhand descriptor can arrive a few frames
-// later than the slot list; submitting immediately reuses the old offhand id
-// and the server rejects the request. Let the snapshot settle first.
-constexpr int64_t kOpenSettleMs = 30;
 constexpr int64_t kScanWaitMs = 1500;
 constexpr int64_t kServerIdTimeoutMs = 2000;
 constexpr int64_t kResponseTimeoutMs = 2500;
 constexpr int64_t kLateWindowMs = 800;
 constexpr int64_t kCloseReplyWindowMs = 3000;
-constexpr int64_t kIdleCloseMs = 50;
+constexpr int64_t kReuseIdleMs = 1200;
 
 struct SlotResult {
   bool present = false;
@@ -192,6 +187,7 @@ struct InventorySession {
   bool hasOpenContainer = false;
   int64_t touched = 0;
   int64_t lateUntil = 0;
+  int64_t reuseUntil = 0;
 };
 
 struct RetiredRequest {
@@ -2365,6 +2361,18 @@ void finishPendingLocked(const char *reason) {
   diagLog(kTag, "finish kind=%d accepted=%d response=%d timeout=%d reason=%s",
           static_cast<int>(task.kind), accepted ? 1 : 0, task.response,
           timedOut ? 1 : 0, reason);
+  if (accepted && task.kind == Pending::On && task.packetOnly &&
+      g_session.open) {
+    // Keep the mirrored window open briefly. The next Auto Swap press can
+    // reuse it and send the request immediately instead of paying another
+    // open/ack round trip. It is closed automatically after idle.
+    g_session.touched = nowMs();
+    g_session.reuseUntil = nowMs() + kReuseIdleMs;
+    if (task.submitted) retireRequest(task.request, nowMs());
+    diagLog(kTag, "finish: hidden session kept for reuse");
+    g_pending = PendingSwap{};
+    return;
+  }
   if (task.ownsScreen || g_session.open) releaseSessionLocked();
   if (task.submitted) retireRequest(task.request, nowMs());
   g_pending = PendingSwap{};
@@ -2384,8 +2392,9 @@ void advanceHiddenSession() {
   }
   if (!g_pending.active) {
     if (g_session.open &&
-        (now - g_session.touched >= kIdleCloseMs ||
+        (now >= g_session.reuseUntil ||
          g_session.player != ClientBridge::instance().getLocalPlayer())) {
+      diagLog(kTag, "reuse idle, closing hidden session");
       releaseSessionLocked();
       g_session = InventorySession{};
     }
@@ -2400,14 +2409,9 @@ void advanceHiddenSession() {
   }
   if (!task.submitted && task.response < 0) {
     if (task.packetOnly) {
-      if (task.ownsScreen && !task.openAcknowledged) {
-        if (now - task.started < kOpenAckTimeoutMs) return;
-        diagLog(kTag, "direct open ack timeout, submitting without ack");
-      }
-      if (task.ownsScreen && task.openAcknowledged &&
-          now - task.started < kOpenSettleMs) {
-        return;
-      }
+      // Queue the ItemStackRequest in the same tick as ContainerOpen. TCP
+      // preserves packet order, so the server processes the open first and
+      // the swap does not pay a second round trip waiting for the ack.
       if (!resolveScanLocked(task)) {
         // response 254 means the refreshed snapshot still has no configured
         // item; finishPendingLocked turns that into the "not found" result.
@@ -2494,8 +2498,12 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
       inventorySlot >= static_cast<int>(kMaxSlots)) {
     return false;
   }
-  if (g_pending.active || g_session.open || g_session.closeAckPending ||
-      nowMs() < g_session.lateUntil) {
+  const int64_t now = nowMs();
+  const bool reuse =
+      g_session.open && g_session.acknowledged && !g_session.closeAckPending &&
+      g_session.player == player && now < g_session.reuseUntil;
+  if (g_pending.active || g_session.closeAckPending ||
+      now < g_session.lateUntil || (g_session.open && !reuse)) {
     return false;
   }
   // Direct ItemStackRequest swap, exactly like the userscript. Do not open a
@@ -2591,26 +2599,33 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
     diagLog(kTag, "begin: source has no server stack id");
     return false;
   }
-  void *client = ClientBridge::instance().getClientInstance();
-  uintptr_t playerVtable = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
-    diagLog(kTag, "begin: player vtable unreadable");
-    return false;
-  }
-  const uintptr_t base = aimbot::mem::gameBase(
-      reinterpret_cast<const void *>(playerVtable));
-  if (!base) {
-    diagLog(kTag, "begin: base unavailable vt=%p",
-            reinterpret_cast<void *>(playerVtable));
-    return false;
-  }
-  void *sender = findPacketSender(client, base);
-  if (!sender) {
-    // The sender is captured from live traffic by the Loopback hooks. If it
-    // has not been seen yet, defer the open and try the request later instead
-    // of surfacing "container unavailable".
-    diagLog(kTag, "begin: packet sender not cached yet client=%p base=%p",
-            client, reinterpret_cast<void *>(base));
+  uintptr_t base = 0;
+  void *sender = nullptr;
+  if (reuse) {
+    base = g_session.base;
+    sender = g_session.sender;
+  } else {
+    void *client = ClientBridge::instance().getClientInstance();
+    uintptr_t playerVtable = 0;
+    if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
+      diagLog(kTag, "begin: player vtable unreadable");
+      return false;
+    }
+    base = aimbot::mem::gameBase(
+        reinterpret_cast<const void *>(playerVtable));
+    if (!base) {
+      diagLog(kTag, "begin: base unavailable vt=%p",
+              reinterpret_cast<void *>(playerVtable));
+      return false;
+    }
+    sender = findPacketSender(client, base);
+    if (!sender) {
+      // The sender is captured from live traffic by the Loopback hooks. If it
+      // has not been seen yet, defer the open and try the request later instead
+      // of surfacing "container unavailable".
+      diagLog(kTag, "begin: packet sender not cached yet client=%p base=%p",
+              client, reinterpret_cast<void *>(base));
+    }
   }
 
   PendingSwap task{};
@@ -2623,7 +2638,8 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   task.rescanAfterAck = kind == Pending::On;
   // The userscript silently opens the player inventory before sending the
   // direct swap; servers ignore ItemStackRequest with no inventory window.
-  task.ownsScreen = sender != nullptr;
+  task.ownsScreen = reuse || sender != nullptr;
+  task.openAcknowledged = reuse;
   task.packetOnly = packetOnly;
   task.request = g_nextRequest;
   g_nextRequest -= 2;
@@ -2670,24 +2686,31 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   task.started = nowMs();
 
   g_pending = task;
-  g_session.player = player;
-  g_session.sender = sender;
-  g_session.base = base;
-  g_session.open = task.ownsScreen;
-  g_session.acknowledged = false;
-  g_session.closeAckPending = false;
-  g_session.lateUntil = 0;
-  g_session.touched = task.started;
-  if (task.ownsScreen) {
-    if (!openHiddenInventory(player, base, sender)) {
-      diagLog(kTag, "begin: hidden open send failed");
-      g_session = InventorySession{};
-      g_pending = PendingSwap{};
-      return false;
-    }
+  if (reuse) {
+    g_session.touched = task.started;
+    g_session.reuseUntil = task.started + kReuseIdleMs;
+    diagLog(kTag, "begin: reusing hidden session");
   } else {
-    g_session.open = false;
-    diagLog(kTag, "begin: no packet sender, direct request without open");
+    g_session.player = player;
+    g_session.sender = sender;
+    g_session.base = base;
+    g_session.open = task.ownsScreen;
+    g_session.acknowledged = false;
+    g_session.closeAckPending = false;
+    g_session.lateUntil = 0;
+    g_session.touched = task.started;
+    g_session.reuseUntil = task.started + kReuseIdleMs;
+    if (task.ownsScreen) {
+      if (!openHiddenInventory(player, base, sender)) {
+        diagLog(kTag, "begin: hidden open send failed");
+        g_session = InventorySession{};
+        g_pending = PendingSwap{};
+        return false;
+      }
+    } else {
+      g_session.open = false;
+      diagLog(kTag, "begin: no packet sender, direct request without open");
+    }
   }
   diagLog(kTag, "pending swap kind=%d slot=%d req=%d", static_cast<int>(kind),
           inventorySlot, task.request);
@@ -2700,22 +2723,33 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
 // first scan misses (fresh relog) so the feature repairs itself.
 bool beginScanRefresh(void *player, void *inventory) {
   if (!player) return false;
-  if (g_pending.active || g_session.open || g_session.closeAckPending ||
-      nowMs() < g_session.lateUntil) {
+  const int64_t now = nowMs();
+  const bool reuse =
+      g_session.open && g_session.acknowledged && !g_session.closeAckPending &&
+      g_session.player == player && now < g_session.reuseUntil;
+  if (g_pending.active || g_session.closeAckPending ||
+      now < g_session.lateUntil || (g_session.open && !reuse)) {
     return false;
   }
-  void *client = ClientBridge::instance().getClientInstance();
-  uintptr_t playerVtable = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
-    return false;
-  }
-  const uintptr_t base = aimbot::mem::gameBase(
-      reinterpret_cast<const void *>(playerVtable));
-  if (!base) return false;
-  void *sender = findPacketSender(client, base);
-  if (!sender) {
-    diagLog(kTag, "scan refresh: packet sender not cached yet");
-    return false;
+  uintptr_t base = 0;
+  void *sender = nullptr;
+  if (reuse) {
+    base = g_session.base;
+    sender = g_session.sender;
+  } else {
+    void *client = ClientBridge::instance().getClientInstance();
+    uintptr_t playerVtable = 0;
+    if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
+      return false;
+    }
+    base = aimbot::mem::gameBase(
+        reinterpret_cast<const void *>(playerVtable));
+    if (!base) return false;
+    sender = findPacketSender(client, base);
+    if (!sender) {
+      diagLog(kTag, "scan refresh: packet sender not cached yet");
+      return false;
+    }
   }
 
   PendingSwap task{};
@@ -2728,25 +2762,33 @@ bool beginScanRefresh(void *player, void *inventory) {
   task.packetOnly = true;
   task.scanOnly = true;
   task.ownsScreen = true;
+  task.openAcknowledged = reuse;
   task.request = g_nextRequest;
   g_nextRequest -= 2;
   if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
   task.started = nowMs();
 
   g_pending = task;
-  g_session.player = player;
-  g_session.sender = sender;
-  g_session.base = base;
-  g_session.open = true;
-  g_session.acknowledged = false;
-  g_session.closeAckPending = false;
-  g_session.lateUntil = 0;
-  g_session.touched = task.started;
-  if (!openHiddenInventory(player, base, sender)) {
-    diagLog(kTag, "scan refresh: hidden open send failed");
-    g_session = InventorySession{};
-    g_pending = PendingSwap{};
-    return false;
+  if (reuse) {
+    g_session.touched = task.started;
+    g_session.reuseUntil = task.started + kReuseIdleMs;
+    diagLog(kTag, "scan refresh: reusing hidden session");
+  } else {
+    g_session.player = player;
+    g_session.sender = sender;
+    g_session.base = base;
+    g_session.open = true;
+    g_session.acknowledged = false;
+    g_session.closeAckPending = false;
+    g_session.lateUntil = 0;
+    g_session.touched = task.started;
+    g_session.reuseUntil = task.started + kReuseIdleMs;
+    if (!openHiddenInventory(player, base, sender)) {
+      diagLog(kTag, "scan refresh: hidden open send failed");
+      g_session = InventorySession{};
+      g_pending = PendingSwap{};
+      return false;
+    }
   }
   diagLog(kTag, "pending scan refresh req=%d", task.request);
   return true;
@@ -3186,15 +3228,19 @@ void InventorySwap::request(bool enabled) {
 void InventorySwap::update() {
   advanceHiddenSession();
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
-  if (g_pending.active || g_session.open || g_session.closeAckPending ||
-      nowMs() < g_session.lateUntil) {
+  void *player = ClientBridge::instance().getLocalPlayer();
+  const int64_t now = nowMs();
+  const bool reuse =
+      g_session.open && g_session.acknowledged && !g_session.closeAckPending &&
+      now < g_session.reuseUntil && g_session.player == player;
+  if (g_pending.active || g_session.closeAckPending ||
+      now < g_session.lateUntil || (g_session.open && !reuse)) {
     return;
   }
   const Pending pending = static_cast<Pending>(g_action.exchange(
       static_cast<int>(Pending::None), std::memory_order_acq_rel));
   if (pending == Pending::None) return;
 
-  void *player = ClientBridge::instance().getLocalPlayer();
   if (!player) {
     setError(-3);
     g_originalSlot.store(-1, std::memory_order_relaxed);
