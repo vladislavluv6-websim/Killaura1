@@ -130,6 +130,11 @@ constexpr uintptr_t kItemStackItem = 0x08;
 constexpr uintptr_t kItemStackAux = 0x20;
 constexpr uintptr_t kItemStackCount = 0x22;
 constexpr int64_t kOpenAckTimeoutMs = 3000;
+// After the server mirrors the hidden ContainerOpen it resends the container
+// snapshot with fresh net ids. The offhand descriptor can arrive a few frames
+// later than the slot list; submitting immediately reuses the old offhand id
+// and the server rejects the request. Let the snapshot settle first.
+constexpr int64_t kOpenSettleMs = 100;
 constexpr int64_t kServerIdTimeoutMs = 2000;
 constexpr int64_t kResponseTimeoutMs = 2500;
 constexpr int64_t kLateWindowMs = 800;
@@ -167,6 +172,7 @@ struct PendingSwap {
   bool ownsScreen = false;
   bool openAcknowledged = false;
   bool packetOnly = false;
+  int retries = 0;
   int response = -1;
   SlotResult firstResult{};
   SlotResult secondResult{};
@@ -2008,6 +2014,21 @@ void finishPendingLocked(const char *reason) {
                  task.secondResult.count == expectedSecond;
     }
   }
+  if (!accepted && task.packetOnly && task.kind == Pending::On &&
+      task.response > 0 && task.response != 255 && task.retries == 0 &&
+      g_session.open) {
+    // The server rejected the request because at least one stack id was stale.
+    // A fresh container snapshot is normally already here by the time the
+    // rejection comes back, so resubmit once with the refreshed ids while the
+    // hidden window is still open.
+    if (task.submitted) retireRequest(task.request, nowMs());
+    diagLog(kTag, "finish: retrying rejected swap with refreshed ids");
+    ++task.retries;
+    task.submitted = false;
+    task.submittedAt = 0;
+    task.response = -1;
+    return;
+  }
   void *first = nullptr;
   void *second = nullptr;
   if (task.inventory) {
@@ -2188,6 +2209,10 @@ void advanceHiddenSession() {
       if (task.ownsScreen && !task.openAcknowledged) {
         if (now - task.started < kOpenAckTimeoutMs) return;
         diagLog(kTag, "direct open ack timeout, submitting without ack");
+      }
+      if (task.ownsScreen && task.openAcknowledged &&
+          now - task.started < kOpenSettleMs) {
+        return;
       }
       if (!submitPendingRequestLocked()) task.response = 255;
     } else {
