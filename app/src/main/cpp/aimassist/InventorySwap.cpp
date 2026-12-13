@@ -197,6 +197,8 @@ struct ServerStack {
   uintptr_t holder = 0;
   std::array<unsigned char, 0x50> desc{};
   std::string name;
+  std::string userData;
+  std::string displayName;
 };
 
 std::array<ServerStack, 36> g_serverInv{};
@@ -581,57 +583,99 @@ bool textHasName(const std::string &text, const std::string &fragment) {
   return normalizeName(text).find(key) != std::string::npos;
 }
 
-bool memoryHasFragment(uintptr_t address, size_t size,
-                       const std::string &fragment) {
-  if (!address || !size || fragment.empty()) return false;
-  std::vector<unsigned char> buffer(size);
-  if (!aimbot::mem::read(address, buffer.data(), size)) return false;
-  if (std::search(buffer.begin(), buffer.end(), fragment.begin(),
-                  fragment.end()) != buffer.end()) {
+// Read a libc++ std::string stored inline in a descriptor. Long strings keep
+// their payload behind a heap pointer; short strings use the SSO buffer.
+bool readStdStringAt(uintptr_t address, std::string &out) {
+  unsigned char head[24]{};
+  if (!aimbot::mem::read(address, head, sizeof(head))) return false;
+  if ((head[0] & 1u) != 0) {
+    uint64_t size = 0;
+    uintptr_t data = 0;
+    std::memcpy(&size, head + 8, sizeof(size));
+    std::memcpy(&data, head + 16, sizeof(data));
+    if (size == 0 || size > 8192 ||
+        !aimbot::mem::isPlausiblePointer(reinterpret_cast<void *>(data))) {
+      return false;
+    }
+    std::vector<char> buffer(static_cast<size_t>(size));
+    if (!aimbot::mem::read(data, buffer.data(), buffer.size())) return false;
+    out.assign(buffer.data(), buffer.size());
     return true;
   }
-  const std::string key = normalizeName(fragment);
-  if (key.empty()) return false;
-  const std::string text(reinterpret_cast<const char *>(buffer.data()),
-                         buffer.size());
-  return normalizeName(text).find(key) != std::string::npos;
+  const size_t size = head[0] >> 1;
+  if (size == 0 || size > 22) return false;
+  out.assign(reinterpret_cast<const char *>(head + 1), size);
+  return true;
 }
 
-// Bounded pointer walk into the Item/ItemStack graph. The custom name sits in
-// a nested NBT compound, often two or three pointers away from the ItemStack.
-bool memoryHasFragmentDeep(uintptr_t address, int depth,
-                           const std::string &fragment, int &budget) {
-  if (!address || depth < 0 || budget <= 0) return false;
-  if (memoryHasFragment(address, 0x200, fragment)) return true;
-  if (depth == 0) return false;
-  for (uintptr_t offset = 0; offset < 0x100;
-       offset += sizeof(uintptr_t)) {
-    uintptr_t child = 0;
-    if (!aimbot::mem::read(address + offset, child)) continue;
-    if (!aimbot::mem::isPlausiblePointer(child)) continue;
-    if (--budget <= 0) return false;
-    if (memoryHasFragmentDeep(child, depth - 1, fragment, budget)) return true;
+bool looksLikeNbt(const std::string &text) {
+  if (text.size() < 8 || text.size() > 8192) return false;
+  if (text.find("display") != std::string::npos ||
+      text.find("custom_name") != std::string::npos ||
+      text.find("item_name") != std::string::npos) {
+    return true;
   }
-  return false;
+  return static_cast<unsigned char>(text[0]) == 0x0A;
 }
 
-// Custom names live in NBT, not in Item::getDescriptionId. Scan the holder and
-// the first pointer level for the UTF-8 bytes of the configured fragment. This
-// is the native equivalent of the userscript B(s)/M(s,key) name matcher.
-bool scanPointerGraph(uintptr_t base, size_t size,
-                      const std::string &fragment, int depth, int budget) {
-  if (!base || !size) return false;
-  if (memoryHasFragment(base, size, fragment)) return true;
-  // Skip offset 0: it is the vtable, never the item data.
-  for (uintptr_t offset = sizeof(uintptr_t); offset < size;
-       offset += sizeof(uintptr_t)) {
-    uintptr_t child = 0;
-    if (!aimbot::mem::read(base + offset, child)) continue;
-    if (!aimbot::mem::isPlausiblePointer(child)) continue;
-    if (--budget <= 0) return false;
-    if (memoryHasFragmentDeep(child, depth, fragment, budget)) return true;
+// The descriptor user data is a serialized NBT compound. Try every aligned
+// field inside the descriptor, but only accept strings that really look like
+// NBT. This avoids the old pointer-graph scan that matched unrelated heap.
+std::string descriptorUserData(uintptr_t descriptor) {
+  std::string merged;
+  for (uintptr_t offset = 0x18; offset < 0x50; offset += sizeof(uintptr_t)) {
+    std::string field;
+    if (!readStdStringAt(descriptor + offset, field)) continue;
+    if (!looksLikeNbt(field)) continue;
+    if (!merged.empty()) merged.push_back('\n');
+    merged += field;
   }
-  return false;
+  return merged;
+}
+
+bool keyEquals(const char *data, const char *key) {
+  for (size_t i = 0; key[i]; ++i) {
+    char a = data[i];
+    char b = key[i];
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+// Extract display.Name/custom_name values without a full NBT parser. Bedrock
+// may serialize NBT little- or big-endian, so both length encodings are tried.
+std::string nbtDisplayName(const std::string &nbt) {
+  static const char *const keys[] = {"Name", "displayName", "customName",
+                                     "custom_name", "item_name"};
+  std::string out;
+  for (size_t pos = 2; pos < nbt.size(); ++pos) {
+    for (const char *key : keys) {
+      const size_t keySize = std::strlen(key);
+      if (pos + keySize + 2 > nbt.size()) continue;
+      if (!keyEquals(nbt.data() + pos, key)) continue;
+      const bool bigKey = static_cast<unsigned char>(nbt[pos - 2]) == 0 &&
+                          static_cast<unsigned char>(nbt[pos - 1]) == keySize;
+      const bool littleKey = static_cast<unsigned char>(nbt[pos - 2]) == keySize &&
+                             static_cast<unsigned char>(nbt[pos - 1]) == 0;
+      if (!bigKey && !littleKey) continue;
+      const unsigned char *length =
+          reinterpret_cast<const unsigned char *>(nbt.data() + pos + keySize);
+      const size_t valueSize = bigKey
+                                   ? (static_cast<size_t>(length[0]) << 8) |
+                                         length[1]
+                                   : (static_cast<size_t>(length[1]) << 8) |
+                                         length[0];
+      if (valueSize == 0 || valueSize > 512 ||
+          pos + keySize + 2 + valueSize > nbt.size()) {
+        continue;
+      }
+      if (!out.empty()) out.push_back('\n');
+      out.append(nbt.data() + pos + keySize + 2, valueSize);
+    }
+  }
+  return out;
 }
 
 bool stackHasFragment(const void *stack, const std::string &fragment) {
@@ -642,15 +686,17 @@ bool stackHasFragment(const void *stack, const std::string &fragment) {
   if (textHasName(itemIdentifier(const_cast<void *>(stack)), fragment)) {
     return true;
   }
-  return scanPointerGraph(base, kItemStackSize, fragment, 2, 128);
+  return false;
 }
 
 bool serverStackHasFragment(const ServerStack &entry,
                             const std::string &fragment) {
   if (!entry.present || fragment.empty()) return false;
   if (textHasName(entry.name, fragment)) return true;
-  const uintptr_t desc = reinterpret_cast<uintptr_t>(entry.desc.data());
-  return scanPointerGraph(desc, entry.desc.size(), fragment, 2, 128);
+  if (textHasName(entry.displayName, fragment)) return true;
+  const std::string key = normalizeName(fragment);
+  if (key.empty() || entry.userData.empty()) return false;
+  return normalizeName(entry.userData).find(key) != std::string::npos;
 }
 
 // The script's name filter must never match a potion/crossbow: only stacks
@@ -694,6 +740,8 @@ void fillServerStack(ServerStack &entry, uintptr_t descPtr, int localIndex,
   entry.holder =
       *reinterpret_cast<uintptr_t *>(entry.desc.data() + kItemStackItem);
   entry.name = gameecs::descriptorItemName(descPtr);
+  entry.userData = descriptorUserData(descPtr);
+  entry.displayName = nbtDisplayName(entry.userData);
   if (entry.name.empty()) {
     void *lp = ClientBridge::instance().getLocalPlayer();
     void *inv = lp ? playerInventory(lp) : nullptr;
@@ -2289,6 +2337,8 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
             entry.holder = *reinterpret_cast<uintptr_t *>(
                 entry.desc.data() + kItemStackItem);
             entry.name = gameecs::descriptorItemName(descPtr);
+            entry.userData = descriptorUserData(descPtr);
+            entry.displayName = nbtDisplayName(entry.userData);
             if (entry.name.empty()) {
               void *lp = ClientBridge::instance().getLocalPlayer();
               void *inv = lp ? playerInventory(lp) : nullptr;
@@ -2312,8 +2362,10 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
               copyDesc(entry, begin + i * 0x50, slot, false);
               if (entry.present) {
                 diagLog(kTag,
-                        "desc inv slot=%d count=%d net=%d name=%s holder=%llx",
+                        "desc inv slot=%d count=%d net=%d name=%s custom=%s "
+                        "holder=%llx",
                         slot, entry.count, entry.netId, entry.name.c_str(),
+                        entry.displayName.c_str(),
                         static_cast<unsigned long long>(entry.holder));
               }
             }
@@ -2337,9 +2389,11 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
             copyDesc(g_serverOffhand, begin, -1, true);
             if (g_serverOffhand.present) {
               diagLog(kTag,
-                      "desc offhand count=%d net=%d name=%s holder=%llx",
+                      "desc offhand count=%d net=%d name=%s custom=%s "
+                      "holder=%llx",
                       g_serverOffhand.count, g_serverOffhand.netId,
                       g_serverOffhand.name.c_str(),
+                      g_serverOffhand.displayName.c_str(),
                       static_cast<unsigned long long>(g_serverOffhand.holder));
             }
           } else {
@@ -2541,8 +2595,22 @@ void InventorySwap::update() {
 
     const auto findKey = [&](const std::string &key, int exclude) -> int {
       if (key.empty()) return -1;
-      // The live Inventory is authoritative for the client's own player and
-      // its slot indices match the request containers exactly.
+      // The packet snapshot is authoritative and carries the server's custom
+      // NBT names even when the local Inventory is empty or hidden.
+      for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
+        if (i == exclude) continue;
+        const ServerStack &entry = g_serverInv[i];
+        if (!entry.present) continue;
+        if (serverStackHasFragment(entry, key)) {
+          diagLog(kTag, "scan server slot=%d net=%d name=%s custom=%s key=%s",
+                  i, entry.netId, entry.name.c_str(),
+                  entry.displayName.c_str(), key.c_str());
+          return i;
+        }
+      }
+      // Fall back to the live Inventory only for stacks whose identifier is a
+      // strict match. Broad memory matching here used to pick random items.
+      if (!inventory) return -1;
       for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
         if (i == exclude) continue;
         void *candidate = itemAt(inventory, i);
@@ -2550,18 +2618,6 @@ void InventorySwap::update() {
         if (stackHasFragment(candidate, key)) {
           diagLog(kTag, "scan local slot=%d name=%s key=%s", i,
                   itemIdentifier(candidate).c_str(), key.c_str());
-          return i;
-        }
-      }
-      // Server-authoritative worlds hide the API inventory; the packet
-      // snapshot still carries every slot and custom NBT name.
-      for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
-        if (i == exclude) continue;
-        const ServerStack &entry = g_serverInv[i];
-        if (!entry.present) continue;
-        if (serverStackHasFragment(entry, key)) {
-          diagLog(kTag, "scan server slot=%d net=%d name=%s key=%s", i,
-                  entry.netId, entry.name.c_str(), key.c_str());
           return i;
         }
       }
@@ -2586,16 +2642,11 @@ void InventorySwap::update() {
       }
     }
     if (source < 0) {
-      if (offA || offB) {
-        // The other named item is already in the left hand, or only one of
-        // the two names exists; there is nothing to exchange.
-        g_lastResult.store(1, std::memory_order_relaxed);
-        g_status.store(2, std::memory_order_relaxed);
-        g_armed.store(true, std::memory_order_relaxed);
-        diagLog(kTag, "scan: offhand already matches a configured name");
-        return;
-      }
-      diagLog(kTag, "scan: no configured item in inventory");
+      // Either the other item is already in the left hand or only one of the
+      // two configured names exists. There is no exchange to perform, so do
+      // not pretend that something was swapped.
+      diagLog(kTag, "scan: no configured item to swap (offA=%d offB=%d)",
+              offA ? 1 : 0, offB ? 1 : 0);
       dumpInventory(player, inventory);
       setError(-1);
       return;
