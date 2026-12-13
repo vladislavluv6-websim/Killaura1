@@ -135,7 +135,7 @@ constexpr int64_t kOpenAckTimeoutMs = 3000;
 // later than the slot list; submitting immediately reuses the old offhand id
 // and the server rejects the request. Let the snapshot settle first.
 constexpr int64_t kOpenSettleMs = 30;
-constexpr int64_t kScanWaitMs = 500;
+constexpr int64_t kScanWaitMs = 1500;
 constexpr int64_t kServerIdTimeoutMs = 2000;
 constexpr int64_t kResponseTimeoutMs = 2500;
 constexpr int64_t kLateWindowMs = 800;
@@ -699,6 +699,35 @@ std::string nbtDisplayName(const std::string &nbt) {
   return out;
 }
 
+void collectCompoundText(uintptr_t compound, std::string &out, int depth,
+                         int &budget);
+
+// Read the live ItemStack's CompoundTag and flatten its strings. The server
+// snapshot carries custom display names, but right after a relog the snapshot
+// is empty while the local inventory already has the stacks. Reading the local
+// tag lets the first click find renamed items without opening the inventory.
+std::string stackUserData(const void *stack) {
+  const uintptr_t base = reinterpret_cast<uintptr_t>(stack);
+  uintptr_t tag = 0;
+  if (!aimbot::mem::read(base + 0x10, tag) ||
+      !aimbot::mem::isPlausiblePointer(tag)) {
+    return {};
+  }
+  std::string out;
+  int budget = 2048;
+  collectCompoundText(tag, out, 0, budget);
+  if (out.empty()) {
+    for (uintptr_t offset = 0x10; offset < 0x40; offset += 0x08) {
+      std::string field;
+      if (readStdStringAt(tag + offset, field) && looksLikeNbt(field)) {
+        if (!out.empty()) out.push_back('\n');
+        out += field;
+      }
+    }
+  }
+  return out;
+}
+
 bool stackHasFragment(const void *stack, const std::string &fragment) {
   if (!stack || fragment.empty()) return false;
   const uintptr_t base = reinterpret_cast<uintptr_t>(stack);
@@ -706,6 +735,11 @@ bool stackHasFragment(const void *stack, const std::string &fragment) {
   if (textHasName(identifier, fragment)) return true;
   if (textHasName(itemIdentifier(const_cast<void *>(stack)), fragment)) {
     return true;
+  }
+  const std::string tag = stackUserData(stack);
+  if (!tag.empty()) {
+    if (textHasName(tag, fragment)) return true;
+    if (textHasName(nbtDisplayName(tag), fragment)) return true;
   }
   return false;
 }
@@ -2002,7 +2036,7 @@ bool submitPendingRequestLocked() {
 // has been refreshed, so a slot move or a fresh relog is picked up without
 // asking the player to open the inventory manually.
 bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
-                                std::string &side) {
+                                std::string &side, bool logMiss = true) {
   source = -1;
   side.clear();
   const std::string fragA = g_itemA;
@@ -2035,8 +2069,11 @@ bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
       void *candidate = itemAt(inventory, i);
       if (!candidate) continue;
       if (stackHasFragment(candidate, key)) {
-        diagLog(kTag, "scan local slot=%d name=%s key=%s", i,
-                itemIdentifier(candidate).c_str(), key.c_str());
+        const std::string tag = stackUserData(candidate);
+        const std::string custom = nbtDisplayName(tag);
+        diagLog(kTag, "scan local slot=%d name=%s custom=%s taglen=%zu key=%s",
+                i, itemIdentifier(candidate).c_str(), custom.c_str(),
+                tag.size(), key.c_str());
         return i;
       }
     }
@@ -2058,9 +2095,11 @@ bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
     }
   }
   if (source < 0) {
-    diagLog(kTag, "scan: no configured item to swap (offA=%d offB=%d)",
-            offA ? 1 : 0, offB ? 1 : 0);
-    dumpInventory(player, inventory);
+    if (logMiss) {
+      diagLog(kTag, "scan: no configured item to swap (offA=%d offB=%d)",
+              offA ? 1 : 0, offB ? 1 : 0);
+      dumpInventory(player, inventory);
+    }
     return false;
   }
   return true;
@@ -2074,7 +2113,8 @@ bool resolveScanLocked(PendingSwap &task) {
   if (!task.scanOnly && !task.rescanAfterAck) return true;
   int source = -1;
   std::string side;
-  if (!findConfiguredSourceLocked(task.player, task.inventory, source, side)) {
+  if (!findConfiguredSourceLocked(task.player, task.inventory, source, side,
+                                  false)) {
     // The full InventoryContent snapshot can arrive a frame or two after the
     // ContainerOpen ack. Keep waiting briefly before declaring the item gone.
     if ((task.scanOnly || task.rescanAfterAck) &&
